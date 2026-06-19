@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "701130681283",
+    "project_id": "motoride-905c4",
+    "storage_bucket": "motoride-905c4.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:701130681283:android:c6bb65c2d479314a2f2b76",
+        "android_client_info": {
+          "package_name": "com.motoride.app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "701130681283-mu47gi5qd2l5qq6fi3ilqvcc30n5q0q5.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.motoride.app",
+            "certificate_hash": "71ed847035e8ea65e1c143fc9e5e544eea65b480"
+          }
+        },
+        {
+          "client_id": "701130681283-5nk9or506pfvmr87enfn9jcolked9ka8.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBl4o1KPUKBWElX7E6YO_qjZ0AIRyFD0hA"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "701130681283-5nk9or506pfvmr87enfn9jcolked9ka8.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
