@@ -25,8 +25,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Help
-import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -41,8 +40,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -53,6 +55,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.ui.window.DialogProperties
 import androidx.room.*
 import androidx.work.*
 import coil.compose.AsyncImage
@@ -77,10 +80,17 @@ import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import java.io.File
 import java.io.FileOutputStream
+import java.io.ByteArrayOutputStream
+import java.util.zip.GZIPOutputStream
+import java.util.zip.GZIPInputStream
+import java.io.ByteArrayInputStream
+import android.graphics.BitmapFactory
+import android.util.Base64
 import java.net.HttpURLConnection
 import java.net.URL
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -110,7 +120,14 @@ import android.provider.CalendarContract
 @Composable
 fun MaintenanceAppPreview() {
     MotorideTheme {
-        MaintenanceApp()
+        MaintenanceApp(
+            onEditVehicle = {}, 
+            showGarage = {}, 
+            showHealthDetails = {}, 
+            onEditTask = {}, 
+            showAddWorkshop = {},
+            onAddMaintenance = {}
+        )
     }
 }
 
@@ -162,9 +179,11 @@ data class FuelLog(
     val vehicleId: String = "default",
     val date: LocalDate = LocalDate.now(),
     val mileage: Int,
-    val liters: Double,
-    val totalCost: Double,
-    val brand: String = ""
+    val liters: Double = 0.0,
+    val totalCost: Double = 0.0,
+    val brand: String = "",
+    val gasType: String = "CORRIENTE", // EXTRA o CORRIENTE
+    val photoBase64: String? = null
 )
 
 @Entity(tableName = "trips")
@@ -187,6 +206,7 @@ data class TrustedWorkshop(
     val notes: String = ""
 )
 
+
 @Entity(tableName = "legal_documents")
 data class LegalDocument(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
@@ -195,7 +215,8 @@ data class LegalDocument(
     val issueDate: LocalDate,
     val validityYears: Long = 1,
     val isEnabled: Boolean = true,
-    val pdfUri: String? = null // Nuevo: Soporte para PDF de póliza
+    val pdfUri: String? = null,
+    val history: List<ServiceRecord> = emptyList()
 ) {
     @Ignore val expiryDate: LocalDate = issueDate.plusYears(validityYears)
     @Ignore val daysRemaining: Long = ChronoUnit.DAYS.between(LocalDate.now(), expiryDate)
@@ -294,7 +315,7 @@ interface MaintenanceDao {
     @Delete suspend fun deleteWorkshop(workshop: TrustedWorkshop): Int
 }
 
-@Database(entities = [Vehicle::class, MaintenanceTask::class, LegalDocument::class, FuelLog::class, Trip::class, TrustedWorkshop::class], version = 12, exportSchema = false)
+@Database(entities = [Vehicle::class, MaintenanceTask::class, LegalDocument::class, FuelLog::class, Trip::class, TrustedWorkshop::class], version = 14, exportSchema = false)
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun maintenanceDao(): MaintenanceDao
@@ -303,7 +324,7 @@ abstract class AppDatabase : RoomDatabase() {
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, "motoride_db")
-                    .fallbackToDestructiveMigration()
+                    .fallbackToDestructiveMigration(false)
                     .build()
                 INSTANCE = instance
                 instance
@@ -331,7 +352,7 @@ class MaintenanceWorker(context: Context, params: WorkerParameters) : CoroutineW
                     else if (days == 0L) notificationHelper.showGenericAlert("Motoride: ¡HOY VENCE!", "Hoy debes realizar la revisión de ${task.name}")
                 }
                 if (task.statusColor == StatusRed || task.statusColor == StatusOrange) {
-                    notificationHelper.showMaintenanceAlert(task.name, task.remainingKm)
+                    notificationHelper.showMaintenanceAlert(task.name, task.remainingKm, vehicle.id)
                 }
             }
             
@@ -354,22 +375,21 @@ class NotificationHelper(private val context: Context) {
     private val channelId = "maintenance_alerts"
     
     init {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val name = "Alertas de Mantenimiento"
-            val descriptionText = "Notificaciones para revisiones de la moto"
-            val importance = android.app.NotificationManager.IMPORTANCE_DEFAULT
-            val channel = android.app.NotificationChannel(channelId, name, importance).apply {
-                description = descriptionText
-            }
-            val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-            notificationManager.createNotificationChannel(channel)
+        val name = "Alertas de Mantenimiento"
+        val descriptionText = "Notificaciones para revisiones de la moto"
+        val importance = android.app.NotificationManager.IMPORTANCE_DEFAULT
+        val channel = android.app.NotificationChannel(channelId, name, importance).apply {
+            description = descriptionText
         }
+        val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        notificationManager.createNotificationChannel(channel)
     }
 
-    fun showMaintenanceAlert(taskName: String, remainingKm: Int) {
+    fun showMaintenanceAlert(taskName: String, remainingKm: Int, vehicleId: String = "default") {
         val okIntent = Intent(context, NotificationActionReceiver::class.java).apply {
             action = "ACTION_MARK_OK"
             putExtra("task_name", taskName)
+            putExtra("vehicle_id", vehicleId)
         }
         val okPendingIntent = android.app.PendingIntent.getBroadcast(context, taskName.hashCode(), okIntent, android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE)
 
@@ -382,7 +402,7 @@ class NotificationHelper(private val context: Context) {
             .addAction(android.R.drawable.ic_input_add, "Todo Bien ✅", okPendingIntent)
 
         with(androidx.core.app.NotificationManagerCompat.from(context)) {
-            if (androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
                 notify(taskName.hashCode(), builder.build())
             }
         }
@@ -397,7 +417,7 @@ class NotificationHelper(private val context: Context) {
             .setAutoCancel(true)
 
         with(androidx.core.app.NotificationManagerCompat.from(context)) {
-            if (androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
                 notify(title.hashCode(), builder.build())
             }
         }
@@ -408,14 +428,49 @@ class NotificationActionReceiver : android.content.BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == "ACTION_MARK_OK") {
             val taskName = intent.getStringExtra("task_name") ?: return
-            // Lógica para marcar como inspeccionado via DB (requiere acceso a repo/dao)
+            val vehicleId = intent.getStringExtra("vehicle_id") ?: "default"
+            
+            val pendingResult = goAsync()
+            val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
+            scope.launch {
+                try {
+                    val db = AppDatabase.getDatabase(context)
+                    val dao = db.maintenanceDao()
+                    val tasks = dao.getTasksForVehicle(vehicleId).first()
+                    val task = tasks.find { it.name == taskName }
+                    if (task != null) {
+                        val vehicles = dao.getAllVehicles().first()
+                        val vehicle = vehicles.find { it.id == vehicleId }
+                        val currentOdo = vehicle?.odometer ?: task.currentMileage
+                        
+                        val record = ServiceRecord(
+                            mileage = currentOdo,
+                            notes = "Inspección rápida desde notificación",
+                            date = LocalDate.now()
+                        )
+                        
+                        val updatedTask = task.copy(
+                            lastMileage = currentOdo,
+                            currentMileage = currentOdo,
+                            nextCheckDate = if (task.intervalMonths > 0) record.date.plusMonths(task.intervalMonths.toLong()) else null,
+                            history = task.history + record
+                        )
+                        dao.insertTask(updatedTask)
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                } finally {
+                    pendingResult.finish()
+                }
+            }
+
             androidx.core.app.NotificationManagerCompat.from(context).cancel(taskName.hashCode())
             Toast.makeText(context, "$taskName: Inspección registrada", Toast.LENGTH_SHORT).show()
         }
     }
 }
 
-sealed class Screen(val route: String, val icon: androidx.compose.ui.graphics.vector.ImageVector, val label: String) {
+sealed class Screen(val route: String, val icon: ImageVector, val label: String) {
     object MyBike : Screen("my_bike", Icons.Default.TwoWheeler, "Mi Moto")
     object Ruta : Screen("ruta", Icons.Default.Explore, "Ruta") // Renombrado
     object Finance : Screen("finance", Icons.Default.Payments, "Finanzas")
@@ -445,9 +500,23 @@ class MaintenanceViewModel : ViewModel() {
     var profileScale by mutableFloatStateOf(1f)
     var profileOffset by mutableStateOf(Offset.Zero)
     var appThemeColor by mutableStateOf(PrimarySlate)
+    var appFontSizeScale by mutableFloatStateOf(1f)
+    var appBikeOpacity by mutableFloatStateOf(0.5f)
     var streakDays by mutableIntStateOf(1) 
     var parkingLocation by mutableStateOf<LatLng?>(null)
-    var activePdfPath by mutableStateOf<String?>(null) // Para el visor interno
+    var homeAddress by mutableStateOf("")
+    var workAddress by mutableStateOf("")
+    var favAddress3 by mutableStateOf("")
+    var favAddress4 by mutableStateOf("")
+    var favName3 by mutableStateOf("")
+    var favName4 by mutableStateOf("")
+    var activePdfPath by mutableStateOf<String?>(null) 
+    
+    // Medical Info
+    var bloodType by mutableStateOf("")
+    var allergies by mutableStateOf("")
+    var emergencyContactName by mutableStateOf("")
+    var emergencyContactPhone by mutableStateOf("")
 
     val tasks = mutableStateListOf<MaintenanceTask>()
     val documents = mutableStateListOf<LegalDocument>()
@@ -575,7 +644,33 @@ class MaintenanceViewModel : ViewModel() {
         
         val colorVal = prefs.getLong("theme_color", PrimarySlate.value.toLong())
         appThemeColor = Color(colorVal.toULong())
+        appFontSizeScale = prefs.getFloat("app_font_scale", 1f)
+        appBikeOpacity = prefs.getFloat("app_bike_opacity", 0.5f)
         streakDays = prefs.getInt("streak_days", 1)
+        homeAddress = prefs.getString("home_addr", "") ?: ""
+        workAddress = prefs.getString("work_addr", "") ?: ""
+        favAddress3 = prefs.getString("fav_addr3", "") ?: ""
+        favAddress4 = prefs.getString("fav_addr4", "") ?: ""
+        favName3 = prefs.getString("fav_name3", "DESTINO 3") ?: "DESTINO 3"
+        favName4 = prefs.getString("fav_name4", "DESTINO 4") ?: "DESTINO 4"
+        bloodType = prefs.getString("blood_type", "") ?: ""
+        allergies = prefs.getString("allergies", "") ?: ""
+        emergencyContactName = prefs.getString("em_name", "") ?: ""
+        emergencyContactPhone = prefs.getString("em_phone", "") ?: ""
+        
+        // Lógica de Racha Diaria
+        val lastLogin = prefs.getString("last_login_date", "")
+        val today = LocalDate.now().toString()
+        if (lastLogin != today) {
+            val lastDate = try { LocalDate.parse(lastLogin) } catch (e: Exception) { null }
+            if (lastDate != null && lastDate == LocalDate.now().minusDays(1)) {
+                streakDays++
+            } else if (lastDate != null && lastDate.isBefore(LocalDate.now().minusDays(1))) {
+                streakDays = 1
+            }
+            prefs.edit().putString("last_login_date", today).putInt("streak_days", streakDays).apply()
+        }
+
         selectedVehicleId = prefs.getString("last_vehicle_id", null)
         val initialVehicleId = selectedVehicleId
 
@@ -642,8 +737,8 @@ class MaintenanceViewModel : ViewModel() {
 
     fun updateVehicle(vehicle: Vehicle, ctx: Context) { 
         viewModelScope.launch { 
-            // Si hay una imagen, nos aseguramos de que no sea pesada para Firestore
-            val optimizedVehicle = if (vehicle.imageBase64 != null && vehicle.imageBase64.length > 200000) {
+            // Si hay una imagen pesada, la optimizamos antes de guardar
+            val optimizedVehicle = if (vehicle.imageBase64 != null && !vehicle.imageBase64.startsWith("/") && vehicle.imageBase64.length > 200000) {
                 try {
                     val bytes = android.util.Base64.decode(vehicle.imageBase64, android.util.Base64.DEFAULT)
                     val bitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
@@ -664,6 +759,8 @@ class MaintenanceViewModel : ViewModel() {
                     octane = optimizedVehicle.octane.uppercase()
                 )
             )
+            // Pequeña espera para asegurar que la DB se actualizó antes de disparar el sync
+            kotlinx.coroutines.delay(500)
             autoSync(ctx) 
         } 
     }
@@ -679,6 +776,24 @@ class MaintenanceViewModel : ViewModel() {
             currentUser = null 
         }
     }
+
+    fun clearAllData(context: Context) {
+        viewModelScope.launch {
+            database?.clearAllTables()
+            context.getSharedPreferences("motoride_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+            // Reiniciar estado local
+            vehicles.clear()
+            tasks.clear()
+            documents.clear()
+            fuelLogs.clear()
+            trips.clear()
+            trustedWorkshops.clear()
+            selectedVehicleId = null
+            profileImageUri = null
+            Toast.makeText(context, "Datos locales eliminados", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     fun autoSync(context: Context) { if (currentUser != null) backupToCloud(context, silent = true) }
 
     fun backupToCloud(context: Context, silent: Boolean = false) {
@@ -687,15 +802,22 @@ class MaintenanceViewModel : ViewModel() {
         
         viewModelScope.launch {
             try {
+                // Usamos la lista de vehículos en memoria que ya está sincronizada con la UI
+                val currentVehicles = vehicles.toList()
+                val currentWorkshops = trustedWorkshops.toList()
+
                 val profileBase64 = profileImageUri?.let { uri ->
-                    val inputStream = context.contentResolver.openInputStream(uri)
-                    val bitmap = android.graphics.BitmapFactory.decodeStream(inputStream)
-                    val out = java.io.ByteArrayOutputStream()
-                    bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, out)
-                    android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.DEFAULT)
+                    try {
+                        val inputStream = context.contentResolver.openInputStream(uri)
+                        val bitmap = android.graphics.BitmapFactory.decodeStream(inputStream)
+                        val out = java.io.ByteArrayOutputStream()
+                        bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, out)
+                        android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.DEFAULT)
+                    } catch (e: Exception) { null }
                 }
                 
-                // Backup Global User Data
+                // Backup Global User Data (Versión ligera para carga rápida)
+                val vehiclesLight = currentVehicles.map { it.copy(imageBase64 = null) }
                 val userData = hashMapOf(
                     "streakDays" to streakDays,
                     "themeColor" to appThemeColor.value.toLong(),
@@ -703,36 +825,88 @@ class MaintenanceViewModel : ViewModel() {
                     "profileScale" to profileScale,
                     "profileX" to profileOffset.x,
                     "profileY" to profileOffset.y,
-                    "vehicles" to cloudGson.toJson(vehicles.toList()),
-                    "trustedWorkshops" to cloudGson.toJson(trustedWorkshops.toList())
+                    "vehicles" to cloudGson.toJson(vehiclesLight),
+                    "trustedWorkshops" to cloudGson.toJson(currentWorkshops)
                 )
                 
-                kotlinx.coroutines.withTimeout(30000) {
+                kotlinx.coroutines.withTimeout(35000) {
                     db.collection("users").document(user.uid).set(userData).await()
                     
-                    // Backup each vehicle's data in a subcollection
-                    vehicles.forEach { vehicle ->
+                    // Backup detallado de cada vehículo en subcolecciones
+                    currentVehicles.forEach { vehicle ->
                         val vehicleTasks = dao?.getTasksForVehicle(vehicle.id)?.first() ?: emptyList()
                         val vehicleDocs = dao?.getDocumentsForVehicle(vehicle.id)?.first() ?: emptyList()
                         val vehicleLogs = dao?.getFuelLogsForVehicle(vehicle.id)?.first() ?: emptyList()
                         val vehicleTrips = dao?.getTripsForVehicle(vehicle.id)?.first() ?: emptyList()
                         
+                        // Función auxiliar para convertir archivo a Base64 con COMPRESIÓN GZIP
+                        fun fileToBase64(path: String?): String? {
+                            if (path == null) return null
+                            return try {
+                                val file = File(path)
+                                if (!file.exists() || !file.isFile) return if (path.length > 1000) path else null
+                                
+                                var bytes = file.readBytes()
+                                
+                                // Si es una imagen, hacemos una compresión extra de resolución
+                                if (path.lowercase().endsWith(".jpg") || path.lowercase().endsWith(".jpeg")) {
+                                    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                    val out = ByteArrayOutputStream()
+                                    // 60% calidad y resolución optimizada para móvil
+                                    bitmap.compress(Bitmap.CompressFormat.JPEG, 60, out)
+                                    bytes = out.toByteArray()
+                                }
+
+                                // COMPRESIÓN GZIP: Reduce archivos PDF y datos hasta un 40% adicional
+                                val byteOut = ByteArrayOutputStream()
+                                GZIPOutputStream(byteOut).use { it.write(bytes) }
+                                Base64.encodeToString(byteOut.toByteArray(), Base64.DEFAULT)
+                            } catch (e: Exception) { null }
+                        }
+
+                        // Subir archivos pesados en documentos separados para no exceder el limite de 1MB por doc
+                        val bikeBase64 = fileToBase64(vehicle.imageBase64)
+                        if (bikeBase64 != null) {
+                            db.collection("users").document(user.uid).collection("vehicle_data").document(vehicle.id).collection("media").document("bike_image").set(mapOf("base64" to bikeBase64)).await()
+                        }
+                        
+                        val manualBase64 = fileToBase64(vehicle.manualPdfUri)
+                        if (manualBase64 != null) {
+                            db.collection("users").document(user.uid).collection("vehicle_data").document(vehicle.id).collection("media").document("manual_pdf").set(mapOf("base64" to manualBase64)).await()
+                        }
+
+                        val insuranceBase64 = fileToBase64(vehicle.insurancePdfUri)
+                        if (insuranceBase64 != null) {
+                            db.collection("users").document(user.uid).collection("vehicle_data").document(vehicle.id).collection("media").document("insurance_pdf").set(mapOf("base64" to insuranceBase64)).await()
+                        }
+
+                        // El JSON principal del vehículo NO llevará los Base64 pesados
                         val vehicleData = hashMapOf(
-                            "vehicleJson" to cloudGson.toJson(vehicle), // Guardar el vehículo completo aquí (con imagen)
+                            "vehicleJson" to cloudGson.toJson(vehicle.copy(imageBase64 = null, manualPdfUri = null, insurancePdfUri = null)), 
                             "tasks" to cloudGson.toJson(vehicleTasks),
                             "documents" to cloudGson.toJson(vehicleDocs),
                             "fuelLogs" to cloudGson.toJson(vehicleLogs),
                             "trips" to cloudGson.toJson(vehicleTrips)
                         )
                         db.collection("users").document(user.uid).collection("vehicle_data").document(vehicle.id).set(vehicleData).await()
+                        
+                        // Backup de PDFs de trámites legales (SOAT/Tecno) en documentos individuales
+                        vehicleDocs.forEach { doc ->
+                            doc.pdfUri?.let { path ->
+                                val docBase64 = fileToBase64(path)
+                                if (docBase64 != null) {
+                                    db.collection("users").document(user.uid).collection("vehicle_data").document(vehicle.id).collection("docs_pdf").document(doc.id).set(mapOf("base64" to docBase64)).await()
+                                }
+                            }
+                        }
                     }
                     
                     isSyncing = false
-                    if (!silent) Toast.makeText(context, "Garaje Sincronizado ✅", Toast.LENGTH_SHORT).show()
+                    if (!silent) Toast.makeText(context, "Sincronización completa ✅", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
                 isSyncing = false
-                if (!silent) Toast.makeText(context, "Error en sincronización", Toast.LENGTH_LONG).show()
+                if (!silent) Toast.makeText(context, "Error al subir datos: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -772,20 +946,89 @@ class MaintenanceViewModel : ViewModel() {
                             try { 
                                 val list: List<Vehicle> = cloudGson.fromJson(json, object : TypeToken<List<Vehicle>>() {}.type)
                                 list.forEach { vehicle ->
-                                    dao?.insertVehicle(vehicle)
+                                    // NO insertar la versión light inmediatamente para evitar borrar la foto local
                                     
                                     // Restore specific vehicle data from subcollection
                                     val vDoc = db.collection("users").document(user.uid).collection("vehicle_data").document(vehicle.id).get().await()
                                     if (vDoc.exists()) {
-                                        // Restaurar el vehículo completo (incluyendo imagen) si existe en la subcolección
+                                        // Función para restaurar Base64 a archivo local con DESCOMPRESIÓN GZIP
+                                        fun restoreFile(data: String?, fileName: String): String? {
+                                            if (data.isNullOrEmpty()) return null
+                                            if (data.length < 500 && data.contains("/")) return data // Es una ruta
+                                            return try {
+                                                val compressedBytes = Base64.decode(data, Base64.DEFAULT)
+                                                val byteIn = ByteArrayInputStream(compressedBytes)
+                                                val gzipIn = GZIPInputStream(byteIn)
+                                                val out = ByteArrayOutputStream()
+                                                val buffer = ByteArray(1024)
+                                                var len: Int
+                                                while (gzipIn.read(buffer).also { len = it } > 0) {
+                                                    out.write(buffer, 0, len)
+                                                }
+                                                val decompressedBytes = out.toByteArray()
+                                                
+                                                val file = File(context.filesDir, fileName)
+                                                FileOutputStream(file).use { it.write(decompressedBytes) }
+                                                file.absolutePath
+                                            } catch (e: Exception) { 
+                                                // Si falla GZIP, intentar guardar como Base64 normal (compatibilidad)
+                                                try {
+                                                    val bytes = Base64.decode(data, Base64.DEFAULT)
+                                                    val file = File(context.filesDir, fileName)
+                                                    FileOutputStream(file).use { it.write(bytes) }
+                                                    file.absolutePath
+                                                } catch (e2: Exception) { null }
+                                            }
+                                        }
+
+                                        // Restaurar el vehículo completo (incluyendo imagen en Base64)
                                         vDoc.getString("vehicleJson")?.let { vJson ->
                                             val fullVehicle: Vehicle = cloudGson.fromJson(vJson, Vehicle::class.java)
-                                            dao?.insertVehicle(fullVehicle)
+                                            
+                                            // Intentar restaurar fotos y manuales desde subcolección media
+                                            viewModelScope.launch {
+                                                try {
+                                                    val bikeDoc = db.collection("users").document(user.uid).collection("vehicle_data").document(vehicle.id).collection("media").document("bike_image").get().await()
+                                                    val bikePath = restoreFile(bikeDoc.getString("base64"), "bike_${vehicle.id}.jpg")
+                                                    
+                                                    val manualDoc = db.collection("users").document(user.uid).collection("vehicle_data").document(vehicle.id).collection("media").document("manual_pdf").get().await()
+                                                    val manualPath = restoreFile(manualDoc.getString("base64"), "manual_${vehicle.id}.pdf")
+                                                    
+                                                    val insuranceDoc = db.collection("users").document(user.uid).collection("vehicle_data").document(vehicle.id).collection("media").document("insurance_pdf").get().await()
+                                                    val insurancePath = restoreFile(insuranceDoc.getString("base64"), "insurance_${vehicle.id}.pdf")
+
+                                                    dao?.insertVehicle(fullVehicle.copy(
+                                                        imageBase64 = bikePath ?: fullVehicle.imageBase64,
+                                                        manualPdfUri = manualPath ?: fullVehicle.manualPdfUri,
+                                                        insurancePdfUri = insurancePath ?: fullVehicle.insurancePdfUri
+                                                    ))
+                                                } catch (e: Exception) { dao?.insertVehicle(fullVehicle) }
+                                            }
                                         }
-                                        vDoc.getString("tasks")?.let { tJson -> val tasks: List<MaintenanceTask> = cloudGson.fromJson(tJson, object : TypeToken<List<MaintenanceTask>>() {}.type); tasks.forEach { dao?.insertTask(it) } }
-                                        vDoc.getString("documents")?.let { dJson -> val docs: List<LegalDocument> = cloudGson.fromJson(dJson, object : TypeToken<List<LegalDocument>>() {}.type); docs.forEach { dao?.insertDocument(it) } }
-                                        vDoc.getString("fuelLogs")?.let { fJson -> val logs: List<FuelLog> = cloudGson.fromJson(fJson, object : TypeToken<List<FuelLog>>() {}.type); logs.forEach { dao?.insertFuelLog(it) } }
-                                        vDoc.getString("trips")?.let { trJson -> val trips: List<Trip> = cloudGson.fromJson(trJson, object : TypeToken<List<Trip>>() {}.type); trips.forEach { dao?.insertTrip(it) } }
+                                        vDoc.getString("tasks")?.let { tJson -> val tasksList: List<MaintenanceTask> = cloudGson.fromJson(tJson, object : TypeToken<List<MaintenanceTask>>() {}.type); tasksList.forEach { dao?.insertTask(it) } }
+                                        vDoc.getString("documents")?.let { dJson -> 
+                                            val docsList: List<LegalDocument> = cloudGson.fromJson(dJson, object : TypeToken<List<LegalDocument>>() {}.type)
+                                            docsList.forEach { doc -> 
+                                                // Intentar restaurar PDF de trámite desde sub-subcolección
+                                                viewModelScope.launch {
+                                                    try {
+                                                        val pdfDoc = db.collection("users").document(user.uid).collection("vehicle_data").document(vehicle.id).collection("docs_pdf").document(doc.id).get().await()
+                                                        val pdfBase64 = pdfDoc.getString("base64")
+                                                        val localPdf = if (pdfBase64 != null) {
+                                                            restoreFile(pdfBase64, "doc_${doc.id}.pdf")
+                                                        } else doc.pdfUri
+                                                        dao?.insertDocument(doc.copy(pdfUri = localPdf))
+                                                    } catch (e: Exception) { dao?.insertDocument(doc) }
+                                                }
+                                            } 
+                                        }
+                                        vDoc.getString("fuelLogs")?.let { fJson -> val logsList: List<FuelLog> = cloudGson.fromJson(fJson, object : TypeToken<List<FuelLog>>() {}.type); logsList.forEach { dao?.insertFuelLog(it) } }
+                                        vDoc.getString("trips")?.let { trJson -> val tripsList: List<Trip> = cloudGson.fromJson(trJson, object : TypeToken<List<Trip>>() {}.type); tripsList.forEach { dao?.insertTrip(it) } }
+                                    } else {
+                                        // Si no hay datos específicos en subcolección, al menos insertamos la versión light
+                                        // Pero preservamos la foto local si existe
+                                        val existing = vehicles.find { it.id == vehicle.id }
+                                        dao?.insertVehicle(vehicle.copy(imageBase64 = existing?.imageBase64))
                                     }
                                 }
                             } catch (e: Exception) {} 
@@ -802,7 +1045,7 @@ class MaintenanceViewModel : ViewModel() {
 
     fun updateOdometer(newKm: Int, context: Context) {
         val vehicle = selectedVehicle ?: return
-        if (newKm < vehicle.odometer) return
+        // Permitimos actualizar siempre, incluso si es menor (para correcciones manuales)
         updateVehicle(vehicle.copy(odometer = newKm), context)
         
         viewModelScope.launch {
@@ -814,12 +1057,41 @@ class MaintenanceViewModel : ViewModel() {
         }
     }
 
+    fun updateFuelLogPhoto(log: FuelLog, photoBase64: String, context: Context) {
+        viewModelScope.launch {
+            dao?.insertFuelLog(log.copy(photoBase64 = photoBase64))
+            autoSync(context)
+        }
+    }
+
+    fun updateServiceRecordPhoto(task: MaintenanceTask, recordId: String, photoBase64: String, context: Context) {
+        viewModelScope.launch {
+            val updatedHistory = task.history.map { 
+                if (it.id == recordId) it.copy(photos = listOf(photoBase64)) else it 
+            }
+            dao?.insertTask(task.copy(history = updatedHistory))
+            autoSync(context)
+        }
+    }
+
     fun savePrefs(ctx: Context) {
         val prefs = ctx.getSharedPreferences("motoride_prefs", Context.MODE_PRIVATE).edit()
         prefs.putString("profile_uri", profileImageUri?.toString())
         prefs.putFloat("profile_scale", profileScale); prefs.putFloat("profile_ox", profileOffset.x); prefs.putFloat("profile_oy", profileOffset.y)
         prefs.putLong("theme_color", appThemeColor.value.toLong())
+        prefs.putFloat("app_font_scale", appFontSizeScale)
+        prefs.putFloat("app_bike_opacity", appBikeOpacity)
         prefs.putInt("streak_days", streakDays)
+        prefs.putString("home_addr", homeAddress)
+        prefs.putString("work_addr", workAddress)
+        prefs.putString("fav_addr3", favAddress3)
+        prefs.putString("fav_addr4", favAddress4)
+        prefs.putString("fav_name3", favName3)
+        prefs.putString("fav_name4", favName4)
+        prefs.putString("blood_type", bloodType)
+        prefs.putString("allergies", allergies)
+        prefs.putString("em_name", emergencyContactName)
+        prefs.putString("em_phone", emergencyContactPhone)
         parkingLocation?.let { prefs.putFloat("park_lat", it.latitude.toFloat()); prefs.putFloat("park_lon", it.longitude.toFloat()) }
         prefs.apply()
     }
@@ -867,6 +1139,27 @@ class MaintenanceViewModel : ViewModel() {
         } 
     }
 
+    fun addLegalRecord(doc: LegalDocument, record: ServiceRecord, context: Context) {
+        viewModelScope.launch {
+            val updatedDoc = doc.copy(
+                issueDate = record.date,
+                history = doc.history + record
+            )
+            dao?.insertDocument(updatedDoc)
+            autoSync(context)
+        }
+    }
+
+    fun updateLegalRecordPhoto(doc: LegalDocument, recordId: String, photoBase64: String, context: Context) {
+        viewModelScope.launch {
+            val updatedHistory = doc.history.map { 
+                if (it.id == recordId) it.copy(photos = listOf(photoBase64)) else it 
+            }
+            dao?.insertDocument(doc.copy(history = updatedHistory))
+            autoSync(context)
+        }
+    }
+
     suspend fun copyUriToInternal(uri: Uri, context: Context, fileName: String): String? = withContext(Dispatchers.IO) {
         try {
             val file = File(context.filesDir, fileName)
@@ -874,16 +1167,22 @@ class MaintenanceViewModel : ViewModel() {
                 FileOutputStream(file).use { output -> input.copyTo(output) }
             }
             file.absolutePath
-        } catch (e: Exception) { null }
+        } catch (e: Exception) { 
+            withContext(Dispatchers.Main) {
+                Toast.makeText(context, "Error al copiar archivo: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+            null 
+        }
     }
 
     fun downloadManual(vehicle: Vehicle, urlStr: String, context: Context, onSuccess: () -> Unit) {
         viewModelScope.launch {
-            val localPath = withContext(Dispatchers.IO) {
+            when (val localPath = withContext(Dispatchers.IO) {
                 try {
                     val url = URL(urlStr)
                     val connection = url.openConnection() as HttpURLConnection
                     connection.requestMethod = "GET"
+                    connection.setRequestProperty("User-Agent", "Mozilla/5.0")
                     connection.connect()
                     
                     if (connection.contentType != "application/pdf" && !urlStr.lowercase().endsWith(".pdf")) {
@@ -896,11 +1195,9 @@ class MaintenanceViewModel : ViewModel() {
                     }
                     file.absolutePath
                 } catch (e: Exception) { null }
-            }
-
-            when (localPath) {
+            }) {
                 "INVALID" -> Toast.makeText(context, "Enlace inválido: Solo se admiten archivos PDF", Toast.LENGTH_LONG).show()
-                null -> Toast.makeText(context, "Error al descargar el manual", Toast.LENGTH_SHORT).show()
+                null -> Toast.makeText(context, "Error al descargar el manual. Verifica el enlace.", Toast.LENGTH_SHORT).show()
                 else -> {
                     updateVehicle(vehicle.copy(manualPdfUri = localPath, manualUrl = urlStr), context)
                     onSuccess()
@@ -954,37 +1251,81 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            MotorideTheme {
-                val viewModel: MaintenanceViewModel = viewModel()
-                val context = LocalContext.current
-                viewModel.init(context)
-                val permissionsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+            val viewModel: MaintenanceViewModel = viewModel()
+            val context = LocalContext.current
+            viewModel.init(context)
+
+            val currentDensity = LocalDensity.current
+            val customDensity = Density(
+                density = currentDensity.density,
+                fontScale = currentDensity.fontScale * viewModel.appFontSizeScale
+            )
+
+            CompositionLocalProvider(LocalDensity provides customDensity) {
+                MotorideTheme {
+                    val permissionsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
                 LaunchedEffect(Unit) { 
                     permissionsLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS, Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
                     
                     // Solicitar ignorar optimización de batería para notificaciones confiables
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        val intent = Intent()
-                        val packageName = context.packageName
-                        val pm = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
-                        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-                            intent.action = android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
-                            intent.data = Uri.parse("package:$packageName")
-                            context.startActivity(intent)
-                        }
+                    val intent = Intent()
+                    val packageName = context.packageName
+                    val pm = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+                    if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                        intent.action = android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+                        intent.data = Uri.parse("package:$packageName")
+                        context.startActivity(intent)
                     }
                 }
                 if (viewModel.currentUser == null) LoginScreen(onLoginSuccess = { viewModel.currentUser = it; viewModel.restoreFromCloud(context) })
                 else MainScreen(viewModel)
+                }
             }
         }
     }
 }
 
 @Composable
+@OptIn(ExperimentalMaterial3Api::class)
 fun MainScreen(viewModel: MaintenanceViewModel) {
     var showInsuranceEdit by remember { mutableStateOf(false) }
+    var showManualEdit by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
+    var showHelp by remember { mutableStateOf(false) }
+    var menuExpanded by remember { mutableStateOf(false) }
+    var adjustImageUri by remember { mutableStateOf<Uri?>(null) }
+    var adjustingProfile by remember { mutableStateOf(false) }
+    var adjustingBike by remember { mutableStateOf(false) }
+    var showOdometerEdit by remember { mutableStateOf(false) }
+    var showGarage by remember { mutableStateOf(false) }
+    var showEditVehicle by remember { mutableStateOf(false) }
+    var showDataPrivacy by remember { mutableStateOf(false) }
+    var showAbout by remember { mutableStateOf(false) }
+    var showAddWorkshop by remember { mutableStateOf(false) }
+    var showHealthDetails by remember { mutableStateOf(false) }
+    var editingTask by remember { mutableStateOf<MaintenanceTask?>(null) }
+    var showAddDialog by remember { mutableStateOf(false) }
+    
+    val context = LocalContext.current
     val hasVehicles = viewModel.vehicles.isNotEmpty()
+
+    val profilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                adjustImageUri = uri; adjustingProfile = true
+            } catch (e: Exception) { adjustImageUri = uri; adjustingProfile = true }
+        }
+    }
+    
+    val bikePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                adjustImageUri = uri; adjustingBike = true
+            } catch (e: Exception) { adjustImageUri = uri; adjustingBike = true }
+        }
+    }
 
     // Force screen to MyBike if no vehicles
     LaunchedEffect(hasVehicles) {
@@ -994,8 +1335,67 @@ fun MainScreen(viewModel: MaintenanceViewModel) {
     }
     
     Scaffold(
+        topBar = {
+            if (hasVehicles && viewModel.activePdfPath == null) {
+                Column {
+                    CenterAlignedTopAppBar(
+                        title = { 
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(start = 8.dp)) {
+                                Surface(
+                                    modifier = Modifier.size(42.dp).shadow(4.dp, CircleShape),
+                                    shape = CircleShape,
+                                    color = Color.White
+                                ) {
+                                    Image(
+                                        painter = painterResource(id = R.drawable.logo), 
+                                        contentDescription = null,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.clickable { showGarage = true }) { 
+                                    Text(viewModel.selectedVehicle?.name?.uppercase() ?: "MOTORIDE", fontWeight = FontWeight.Black, letterSpacing = 0.5.sp, fontSize = 18.sp)
+                                    Text("${viewModel.selectedVehicle?.odometer ?: 0} km", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color.White.copy(alpha = 0.8f))
+                                }
+                                Spacer(modifier = Modifier.weight(1f))
+                                Box(modifier = Modifier.size(42.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.3f))) {
+                                    if (viewModel.profileImageUri != null) AsyncImage(model = viewModel.profileImageUri, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize().graphicsLayer(scaleX = viewModel.profileScale, scaleY = viewModel.profileScale, translationX = viewModel.profileOffset.x, translationY = viewModel.profileOffset.y)) 
+                                    else Icon(Icons.Default.Person, null, modifier = Modifier.align(Alignment.Center), tint = Color.White) 
+                                } 
+                                Spacer(modifier = Modifier.width(2.dp))
+                            } 
+                        },
+                        colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
+                            containerColor = viewModel.appThemeColor, 
+                            titleContentColor = Color.White,
+                            scrolledContainerColor = viewModel.appThemeColor,
+                            navigationIconContentColor = Color.White,
+                            actionIconContentColor = Color.White
+                        ),
+                        actions = { 
+                            IconButton(onClick = { menuExpanded = true }) { Icon(Icons.Default.MoreVert, null, tint = Color.White) }
+                            DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) { 
+                                DropdownMenuItem(text = { Text("Foto de Perfil") }, onClick = { menuExpanded = false; profilePicker.launch(arrayOf("image/*")) }, leadingIcon = { Icon(Icons.Default.AccountCircle, null) })
+                                DropdownMenuItem(text = { Text("Foto de la Moto") }, onClick = { menuExpanded = false; bikePicker.launch(arrayOf("image/*")) }, leadingIcon = { Icon(Icons.Default.AddAPhoto, null) })
+                                HorizontalDivider()
+                                DropdownMenuItem(text = { Text("Actualizar Kilometraje") }, onClick = { menuExpanded = false; showOdometerEdit = true }, leadingIcon = { Icon(Icons.Default.Speed, null) })
+                                DropdownMenuItem(text = { Text("Seguro / Asistencia") }, onClick = { menuExpanded = false; showInsuranceEdit = true }, leadingIcon = { Icon(Icons.Default.Shield, null) })
+                                DropdownMenuItem(text = { Text("Manual de la Moto") }, onClick = { menuExpanded = false; showManualEdit = true }, leadingIcon = { Icon(Icons.AutoMirrored.Filled.MenuBook, null) })
+                                DropdownMenuItem(text = { Text("Tratamiento de Datos") }, onClick = { menuExpanded = false; showDataPrivacy = true }, leadingIcon = { Icon(Icons.Default.Gavel, null) })
+                                DropdownMenuItem(text = { Text("Ajustes") }, onClick = { menuExpanded = false; showSettings = true }, leadingIcon = { Icon(Icons.Default.Palette, null) })
+                                DropdownMenuItem(text = { Text("Ayuda") }, onClick = { menuExpanded = false; showHelp = true }, leadingIcon = { Icon(Icons.AutoMirrored.Filled.Help, null) })
+                                DropdownMenuItem(text = { Text("Acerca de") }, onClick = { menuExpanded = false; showAbout = true }, leadingIcon = { Icon(Icons.Default.Info, null) })
+                                DropdownMenuItem(text = { Text("Cerrar Sesión") }, onClick = { menuExpanded = false; viewModel.logout(context) }, leadingIcon = { Icon(Icons.AutoMirrored.Filled.Logout, null) }) 
+                            } 
+                        },
+                        windowInsets = WindowInsets.statusBars
+                    )
+                    if (viewModel.isSyncing) LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = Color.White, trackColor = viewModel.appThemeColor.copy(alpha = 0.5f))
+                }
+            }
+        },
         bottomBar = {
-            if (hasVehicles) {
+            if (hasVehicles && viewModel.activePdfPath == null) {
                 NavigationBar(containerColor = Color.White) {
                     val screens = listOf(Screen.MyBike, Screen.Ruta, Screen.Finance)
                     screens.forEach { screen ->
@@ -1009,9 +1409,19 @@ fun MainScreen(viewModel: MaintenanceViewModel) {
             }
         }
     ) { innerPadding -> 
-        Box(modifier = Modifier.padding(innerPadding)) { 
+        val paddingToUse = if (viewModel.activePdfPath != null) PaddingValues(0.dp) else innerPadding
+        
+        Box(modifier = Modifier.padding(paddingToUse)) {
             when (viewModel.currentScreen) { 
-                Screen.MyBike -> MaintenanceApp(viewModel)
+                Screen.MyBike -> MaintenanceApp(
+                    viewModel = viewModel,
+                    onEditVehicle = { showEditVehicle = true },
+                    showGarage = { showGarage = true },
+                    showHealthDetails = { showHealthDetails = true },
+                    onEditTask = { editingTask = it },
+                    showAddWorkshop = { showAddWorkshop = true },
+                    onAddMaintenance = { showAddDialog = true }
+                )
                 Screen.Ruta -> if (hasVehicles) TouringScreen(viewModel, onEditInsurance = { showInsuranceEdit = true })
                 Screen.Finance -> if (hasVehicles) FinanceScreen(viewModel) 
             } 
@@ -1083,11 +1493,138 @@ fun MainScreen(viewModel: MaintenanceViewModel) {
             onConfirm = { n, p, pdf -> 
                 viewModel.selectedVehicle?.let { vehicle ->
                     viewModel.viewModelScope.launch {
-                        val localPath = pdf?.let { viewModel.copyUriToInternal(it, context, "insurance_${vehicle.id}.pdf") }
+                        val localPath = if (pdf != null) {
+                            if (pdf.toString().startsWith("content://")) {
+                                viewModel.copyUriToInternal(pdf, context, "insurance_${vehicle.id}.pdf") ?: vehicle.insurancePdfUri
+                            } else pdf.toString()
+                        } else vehicle.insurancePdfUri
+                        
                         viewModel.updateVehicle(vehicle.copy(insuranceName = n, insurancePhone = p, insurancePdfUri = localPath), context) 
                     }
                 }
                 showInsuranceEdit = false 
+            }
+        )
+    }
+
+    if (showAddWorkshop) {
+        AddWorkshopDialog(
+            onDismiss = { showAddWorkshop = false },
+            onConfirm = { name, phone, address, notes ->
+                viewModel.addWorkshop(TrustedWorkshop(name = name.uppercase(), phone = phone, address = address.uppercase(), notes = notes.uppercase()), context)
+                showAddWorkshop = false
+            }
+        )
+    }
+    if (showOdometerEdit) OdometerEditDialog(onDismiss = { showOdometerEdit = false }, currentKm = viewModel.selectedVehicle?.odometer ?: 0, onConfirm = { viewModel.updateOdometer(it, context); showOdometerEdit = false })
+    if (adjustingProfile && adjustImageUri != null) ImageAdjustDialog(uri = adjustImageUri!!, onDismiss = { adjustingProfile = false }, onConfirm = { s, o -> viewModel.profileImageUri = adjustImageUri; viewModel.profileScale = s; viewModel.profileOffset = o; viewModel.savePrefs(context); viewModel.backupToCloud(context, silent = true); adjustingProfile = false })
+    if (adjustingBike && adjustImageUri != null) {
+        ImageAdjustDialog(uri = adjustImageUri!!, onDismiss = { adjustingBike = false }, onConfirm = { s, o -> 
+            viewModel.selectedVehicle?.let { v ->
+                viewModel.viewModelScope.launch(Dispatchers.IO) {
+                    try {
+                        val inputStream = context.contentResolver.openInputStream(adjustImageUri!!)
+                        val originalBitmap = android.graphics.BitmapFactory.decodeStream(inputStream)
+                        
+                        // Redimensionar para optimizar espacio
+                        val ratio = originalBitmap.width.toFloat() / originalBitmap.height.toFloat()
+                        val targetWidth = 1000
+                        val targetHeight = (targetWidth / ratio).toInt()
+                        val bitmap = android.graphics.Bitmap.createScaledBitmap(originalBitmap, targetWidth, targetHeight, true)
+                        
+                        // GUARDAR EN ARCHIVO LOCAL (EVITA TransactionTooLargeException)
+                        val file = File(context.filesDir, "bike_${v.id}.jpg")
+                        FileOutputStream(file).use { out ->
+                            bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 75, out)
+                        }
+                        val localPath = file.absolutePath
+                        
+                        withContext(Dispatchers.Main) {
+                            viewModel.updateVehicle(v.copy(imageBase64 = localPath, imageScale = s, imageOffsetX = o.x, imageOffsetY = o.y), context)
+                        }
+                    } catch (e: Exception) {
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(context, "Error al procesar foto", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+            adjustingBike = false 
+        })
+    }
+    if (showAddDialog) {
+        val initialKm = viewModel.selectedVehicle?.odometer?.toString() ?: "0"
+        AddTaskDialog(
+            onDismiss = { showAddDialog = false }, 
+            onConfirmKm = { n: String, i: Int, m: Int, mo: Int -> viewModel.addTask(n, i, m, mo); viewModel.autoSync(context); showAddDialog = false }, 
+            onConfirmTime = { n: String, d: LocalDate, mo: Int -> 
+                viewModel.addTaskTime(n, d, mo)
+                viewModel.autoSync(context)
+                // Abrir calendario automáticamente
+                val intent = Intent(Intent.ACTION_INSERT)
+                    .setData(CalendarContract.Events.CONTENT_URI)
+                    .putExtra(CalendarContract.Events.TITLE, "Motoride: Revisión $n")
+                    .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+                    .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, d.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli())
+                    .putExtra(CalendarContract.Events.DESCRIPTION, "Meta de mantenimiento programada en Motoride.")
+                context.startActivity(intent)
+                showAddDialog = false 
+            },
+            themeColor = viewModel.appThemeColor,
+            initialBikeMileage = initialKm
+        )
+    }
+    if (showManualEdit) ManualEditDialog(
+        onDismiss = { showManualEdit = false }, 
+        currentUrl = viewModel.selectedVehicle?.manualUrl ?: "", 
+        currentPdf = viewModel.selectedVehicle?.manualPdfUri?.let { Uri.parse(it) }, 
+        onImportUrl = { urlStr ->
+            viewModel.selectedVehicle?.let { v ->
+                viewModel.downloadManual(v, urlStr, context) { showManualEdit = false }
+            }
+        },
+        onConfirm = { url, pdf -> 
+            viewModel.selectedVehicle?.let { v ->
+                viewModel.viewModelScope.launch {
+                    val localPath = if (pdf != null) {
+                        if (pdf.toString().startsWith("content://")) {
+                            viewModel.copyUriToInternal(pdf, context, "manual_${v.id}.pdf") ?: v.manualPdfUri
+                        } else pdf.toString()
+                    } else v.manualPdfUri
+
+                    val finalUrl = if (url.isNotBlank() && !url.startsWith("http")) "https://$url" else url
+                    viewModel.updateVehicle(v.copy(manualUrl = finalUrl, manualPdfUri = localPath), context)
+                }
+            }
+            showManualEdit = false 
+        }
+    )
+    if (showSettings) SettingsDialog(onDismiss = { showSettings = false }, viewModel = viewModel)
+    if (showHelp) HelpDialog(onDismiss = { showHelp = false })
+    if (showGarage) GarageDialog(onDismiss = { showGarage = false }, viewModel = viewModel)
+    if (showEditVehicle) {
+        viewModel.selectedVehicle?.let { v ->
+            AddVehicleDialog(
+                onDismiss = { showEditVehicle = false },
+                onConfirm = { n, b, m, p, y, oil, oct, pfs, pfl, prs, prl, df, dr -> 
+                    viewModel.updateVehicle(v.copy(name = n, brand = b, model = m, plate = p, year = y, oilType = oil, octane = oct, tirePressureFrontSolo = pfs, tirePressureFrontLoad = pfl, tirePressureRearSolo = prs, tirePressureRearLoad = prl, frontTireDot = df, rearTireDot = dr), context)
+                    showEditVehicle = false 
+                },
+                initialName = v.name, initialBrand = v.brand, initialModel = v.model, initialPlate = v.plate, initialYear = v.year, initialOil = v.oilType, initialOctane = v.octane, initialPfSolo = v.tirePressureFrontSolo, initialPfLoad = v.tirePressureFrontLoad, initialPrSolo = v.tirePressureRearSolo, initialPrLoad = v.tirePressureRearLoad, initialDotF = v.frontTireDot, initialDotR = v.rearTireDot
+            )
+        }
+    }
+    if (showDataPrivacy) DataPrivacyDialog(onDismiss = { showDataPrivacy = false })
+    if (showAbout) AboutDialog(onDismiss = { showAbout = false })
+    if (showHealthDetails) HealthDetailsDialog(onDismiss = { showHealthDetails = false }, viewModel = viewModel)
+    if (editingTask != null) {
+        EditTaskDialog(
+            task = editingTask!!,
+            onDismiss = { editingTask = null },
+            onConfirm = { updatedTask -> 
+                viewModel.updateTask(updatedTask)
+                viewModel.autoSync(context)
+                editingTask = null 
             }
         )
     }
@@ -1150,7 +1687,7 @@ fun LoginScreen(onLoginSuccess: (FirebaseUser) -> Unit) {
                             val googleIdOption = GetGoogleIdOption.Builder()
                                 .setFilterByAuthorizedAccounts(false)
                                 .setServerClientId("701130681283-5nk9or506pfvmr87enfn9jcolked9ka8.apps.googleusercontent.com")
-                                .setAutoSelectEnabled(true)
+                                .setAutoSelectEnabled(false)
                                 .build()
                             val request = GetCredentialRequest.Builder().addCredentialOption(googleIdOption).build()
                             val result = credentialManager.getCredential(context = context, request = request)
@@ -1164,7 +1701,7 @@ fun LoginScreen(onLoginSuccess: (FirebaseUser) -> Unit) {
                 colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
                 shape = RoundedCornerShape(20.dp)
             ) {
-                Icon(Icons.Default.Login, null, tint = PrimarySlate)
+                Icon(Icons.AutoMirrored.Filled.Login, null, tint = PrimarySlate)
                 Spacer(modifier = Modifier.width(16.dp))
                 Text("Entrar con Google", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = PrimarySlate)
             }
@@ -1206,97 +1743,24 @@ private fun handleSignIn(result: GetCredentialResponse, onLoginSuccess: (Firebas
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MaintenanceApp(viewModel: MaintenanceViewModel = viewModel()) {
-    var showAddDialog by remember { mutableStateOf(false) }; var showSettings by remember { mutableStateOf(false) }; var showInsuranceEdit by remember { mutableStateOf(false) }; var showManualEdit by remember { mutableStateOf(false) }; var showHelp by remember { mutableStateOf(false) }; var menuExpanded by remember { mutableStateOf(false) }; var adjustImageUri by remember { mutableStateOf<Uri?>(null) }; var adjustingProfile by remember { mutableStateOf(false) }; var adjustingBike by remember { mutableStateOf(false) }; var showOdometerEdit by remember { mutableStateOf(false) }; var showGarage by remember { mutableStateOf(false) }
-    var showEditVehicle by remember { mutableStateOf(false) }
-    var showDataPrivacy by remember { mutableStateOf(false) }
-    var showAbout by remember { mutableStateOf(false) }
-    var showHealthDetails by remember { mutableStateOf(false) }
-    var editingTask by remember { mutableStateOf<MaintenanceTask?>(null) }
-    var showAddWorkshop by remember { mutableStateOf(false) }
+fun MaintenanceApp(
+    viewModel: MaintenanceViewModel = viewModel(),
+    onEditVehicle: () -> Unit,
+    showGarage: () -> Unit,
+    showHealthDetails: () -> Unit,
+    onEditTask: (MaintenanceTask) -> Unit,
+    showAddWorkshop: () -> Unit,
+    onAddMaintenance: () -> Unit
+) {
     val context = LocalContext.current
-    
-    val profilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            try {
-                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                adjustImageUri = uri; adjustingProfile = true
-            } catch (e: Exception) { adjustImageUri = uri; adjustingProfile = true }
-        }
-    }
-    
-    val bikePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            try {
-                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                adjustImageUri = uri; adjustingBike = true
-            } catch (e: Exception) { adjustImageUri = uri; adjustingBike = true }
-        }
-    }
 
     Scaffold(
-        topBar = {
-            Column {
-                TopAppBar(
-                    title = { 
-                    Row(verticalAlignment = Alignment.CenterVertically) { 
-                        Surface(
-                            modifier = Modifier.size(42.dp).shadow(4.dp, CircleShape),
-                            shape = CircleShape,
-                            color = Color.White
-                        ) {
-                            Image(
-                                painter = painterResource(id = R.drawable.logo), 
-                                contentDescription = null,
-                                modifier = Modifier.padding(1.dp).fillMaxSize()
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.clickable { showGarage = true }) { 
-                            Text(viewModel.selectedVehicle?.name?.uppercase() ?: "MOTORIDE", fontWeight = FontWeight.Black, letterSpacing = 1.sp, fontSize = 18.sp)
-                            Text("${viewModel.selectedVehicle?.odometer ?: 0} km", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White.copy(alpha = 0.8f)) 
-                        }
-                        Spacer(modifier = Modifier.weight(1f))
-                        Box(modifier = Modifier.size(42.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.3f))) { 
-                            if (viewModel.profileImageUri != null) AsyncImage(model = viewModel.profileImageUri, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize().graphicsLayer(scaleX = viewModel.profileScale, scaleY = viewModel.profileScale, translationX = viewModel.profileOffset.x, translationY = viewModel.profileOffset.y)) 
-                            else Icon(Icons.Default.Person, null, modifier = Modifier.align(Alignment.Center), tint = Color.White) 
-                        } 
-                    } 
-                },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = viewModel.appThemeColor, titleContentColor = Color.White),
-                    actions = { 
-                        if (viewModel.vehicles.isNotEmpty()) {
-                            IconButton(onClick = { menuExpanded = true }) { Icon(Icons.Default.MoreVert, null, tint = Color.White) }
-                            DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) { 
-                                DropdownMenuItem(text = { Text("Mi Perfil") }, onClick = { menuExpanded = false; profilePicker.launch(arrayOf("image/*")) }, leadingIcon = { Icon(Icons.Default.AccountCircle, null) })
-                                DropdownMenuItem(text = { Text("Foto de la Moto") }, onClick = { menuExpanded = false; bikePicker.launch(arrayOf("image/*")) }, leadingIcon = { Icon(Icons.Default.AddAPhoto, null) })
-                                HorizontalDivider()
-                                DropdownMenuItem(text = { Text("Actualizar Kilometraje") }, onClick = { menuExpanded = false; showOdometerEdit = true }, leadingIcon = { Icon(Icons.Default.Speed, null) })
-                                DropdownMenuItem(text = { Text("Seguro / Asistencia") }, onClick = { menuExpanded = false; showInsuranceEdit = true }, leadingIcon = { Icon(Icons.Default.Shield, null) })
-                                DropdownMenuItem(text = { Text("Manual de la Moto") }, onClick = { menuExpanded = false; showManualEdit = true }, leadingIcon = { Icon(Icons.AutoMirrored.Filled.MenuBook, null) })
-                                DropdownMenuItem(text = { Text("Tratamiento de Datos") }, onClick = { menuExpanded = false; showDataPrivacy = true }, leadingIcon = { Icon(Icons.Default.Gavel, null) })
-                                DropdownMenuItem(text = { Text("Ajustes") }, onClick = { menuExpanded = false; showSettings = true }, leadingIcon = { Icon(Icons.Default.Palette, null) })
-                                DropdownMenuItem(text = { Text("Ayuda") }, onClick = { menuExpanded = false; showHelp = true }, leadingIcon = { Icon(Icons.AutoMirrored.Filled.Help, null) })
-                                DropdownMenuItem(text = { Text("Acerca de") }, onClick = { menuExpanded = false; showAbout = true }, leadingIcon = { Icon(Icons.Default.Info, null) })
-                                DropdownMenuItem(text = { Text("Cerrar Sesión") }, onClick = { menuExpanded = false; viewModel.logout(context) }, leadingIcon = { Icon(Icons.Default.Logout, null) }) 
-                            } 
-                        } else {
-                            // Only logout is allowed if no vehicle
-                            IconButton(onClick = { menuExpanded = true }) { Icon(Icons.Default.MoreVert, null, tint = Color.White) }
-                            DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                                DropdownMenuItem(text = { Text("Cerrar Sesión") }, onClick = { menuExpanded = false; viewModel.logout(context) }, leadingIcon = { Icon(Icons.Default.Logout, null) })
-                            }
-                        }
-                    }
-                )
-                if (viewModel.isSyncing) LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = Color.White, trackColor = viewModel.appThemeColor.copy(alpha = 0.5f))
-            }
-        },
         floatingActionButton = { 
             if (viewModel.vehicles.isNotEmpty()) {
-                FloatingActionButton(onClick = { showAddDialog = true }, containerColor = viewModel.appThemeColor, shape = CircleShape) { Icon(Icons.Default.Add, null, tint = Color.White) } 
+                FloatingActionButton(onClick = { onAddMaintenance() }, containerColor = viewModel.appThemeColor, shape = CircleShape) { Icon(Icons.Default.Add, null, tint = Color.White) }
             }
-        }
+        },
+        contentWindowInsets = WindowInsets(0, 0, 0, 0)
     ) { innerPadding ->
         if (viewModel.vehicles.isEmpty()) {
             // PANTALLA DE BIENVENIDA (ONBOARDING)
@@ -1336,8 +1800,14 @@ fun MaintenanceApp(viewModel: MaintenanceViewModel = viewModel()) {
                     if (v?.imageBase64 != null) {
                         val bitmap = remember(v.imageBase64) {
                             try {
-                                val bytes = android.util.Base64.decode(v.imageBase64, android.util.Base64.DEFAULT)
-                                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                if (v.imageBase64.startsWith("/")) {
+                                    // Cargar desde archivo local
+                                    android.graphics.BitmapFactory.decodeFile(v.imageBase64)
+                                } else {
+                                    // Cargar desde Base64 (compatibilidad con versiones anteriores)
+                                    val bytes = android.util.Base64.decode(v.imageBase64, android.util.Base64.DEFAULT)
+                                    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                }
                             } catch (e: Exception) { null }
                         }
                         bitmap?.let { 
@@ -1345,38 +1815,71 @@ fun MaintenanceApp(viewModel: MaintenanceViewModel = viewModel()) {
                                 bitmap = it.asImageBitmap(), 
                                 contentDescription = null, 
                                 contentScale = ContentScale.Crop, 
-                                modifier = Modifier.fillMaxSize().alpha(0.5f).graphicsLayer(scaleX = v.imageScale, scaleY = v.imageScale, translationX = v.imageOffsetX, translationY = v.imageOffsetY)
+                                modifier = Modifier.fillMaxSize().alpha(viewModel.appBikeOpacity).graphicsLayer(scaleX = v.imageScale, scaleY = v.imageScale, translationX = v.imageOffsetX, translationY = v.imageOffsetY)
                             ) 
                         }
                     }
                     Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.5f)))))
                     
-                    // Contenedor para alinear chips y botones horizontalmente
-                    Box(modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 24.dp, vertical = 16.dp)) {
+                    // Contenedor para alinear chips y botones horizontalmente sin superposición
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 16.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Bottom
+                    ) {
                         // Lado izquierdo: Chips y Salud
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.clickable { showHealthDetails = true }
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .clickable { showHealthDetails() }
                         ) {
                             val animatedProgress by animateFloatAsState(targetValue = viewModel.bikeHealthScore ?: 0f, animationSpec = tween(1500, easing = FastOutSlowInEasing), label = "")
                             val healthColor = when { viewModel.bikeHealthScore == null -> Color.White; viewModel.bikeHealthScore!! >= 0.9f -> StatusGreen; viewModel.bikeHealthScore!! >= 0.7f -> StatusOrange; else -> StatusRed }
-                            CircularProgressIndicator(progress = { animatedProgress }, modifier = Modifier.size(70.dp), color = healthColor, trackColor = Color.Black.copy(alpha = 0.2f), strokeWidth = 6.dp)
-                            Spacer(modifier = Modifier.width(16.dp))
+                            
+                            // Círculo ajustado para coincidir con el alto de botones y texto
+                            Box(modifier = Modifier.size(52.dp), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(progress = { animatedProgress }, modifier = Modifier.fillMaxSize(), color = healthColor, trackColor = Color.Black.copy(alpha = 0.2f), strokeWidth = 6.dp)
+                            }
+                            
+                            Spacer(modifier = Modifier.width(14.dp))
                             Column {
                                 val healthLabel = viewModel.bikeHealthScore?.let { if (it >= 0.9f) "EXCELENTE" else if (it >= 0.7f) "BUENO" else if (it >= 0.5f) "REGULAR" else "CRÍTICO" } ?: "SIN DATOS"
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(healthLabel, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
+                                    Text(healthLabel, color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Black)
                                     HelpIcon("Salud de la Moto", "Este puntaje refleja el estado general basado en mantenimientos, documentos y consumo.")
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Surface(color = Color.Black.copy(alpha = 0.3f), shape = RoundedCornerShape(16.dp), modifier = Modifier.height(32.dp)) { Row(modifier = Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.LocalFireDepartment, null, tint = Color(0xFFFFA500), modifier = Modifier.size(16.dp)); Text(" ${viewModel.streakDays} d", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold) } }
-                                    Surface(color = Color.Black.copy(alpha = 0.3f), shape = RoundedCornerShape(16.dp), modifier = Modifier.height(32.dp)) { Row(modifier = Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.EmojiEvents, null, tint = Color.Yellow, modifier = Modifier.size(16.dp)); Text(" ${viewModel.level}", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold) } }
+                                    Surface(color = Color.Black.copy(alpha = 0.3f), shape = RoundedCornerShape(16.dp), modifier = Modifier.height(30.dp)) { Row(modifier = Modifier.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.LocalFireDepartment, null, tint = Color(0xFFFFA500), modifier = Modifier.size(16.dp)); Text(" ${viewModel.streakDays} d", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold) } }
+                                    Surface(color = Color.Black.copy(alpha = 0.3f), shape = RoundedCornerShape(16.dp), modifier = Modifier.height(30.dp)) { Row(modifier = Modifier.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.EmojiEvents, null, tint = Color.Yellow, modifier = Modifier.size(16.dp)); Text(" ${viewModel.level}", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold) } }
+                                    
+                                    // Nuevo: Atajo dinámico de Checklist si es uso intensivo
+                                    if (viewModel.getAverageKmPerMonth() > 1500) {
+                                        Surface(
+                                            color = StatusOrange.copy(alpha = 0.8f), 
+                                            shape = RoundedCornerShape(16.dp), 
+                                            modifier = Modifier.height(30.dp).clickable { showHealthDetails() }
+                                        ) { 
+                                            Row(modifier = Modifier.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) { 
+                                                Icon(Icons.AutoMirrored.Filled.FactCheck, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                                Text(" Checklist", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Black) 
+                                            } 
+                                        }
+                                    }
                                 }
                             }
                         }
 
-                        // Botones de acción flotantes (Manual y Garaje) - Alineados verticalmente a la derecha
-                        Column(modifier = Modifier.align(Alignment.BottomEnd), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Spacer(modifier = Modifier.width(6.dp))
+
+                        // Botones de acción flotantes (Manual y Garaje) - Alineados a la derecha
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally, 
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             // Botón Manual
                             if (v?.manualUrl?.isNotBlank() == true || v?.manualPdfUri != null) {
                                 FilledTonalButton(
@@ -1386,7 +1889,7 @@ fun MaintenanceApp(viewModel: MaintenanceViewModel = viewModel()) {
                                     shape = RoundedCornerShape(16.dp),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                                     colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color.Black.copy(alpha = 0.3f), contentColor = Color.White),
-                                    modifier = Modifier.height(32.dp).width(130.dp)
+                                    modifier = Modifier.height(32.dp).width(90.dp)
                                 ) {
                                     Icon(Icons.AutoMirrored.Filled.MenuBook, null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
@@ -1394,17 +1897,17 @@ fun MaintenanceApp(viewModel: MaintenanceViewModel = viewModel()) {
                                 }
                             }
 
-                            // Botón Mi Garaje
+                            // Botón Garaje
                             FilledTonalButton(
-                                onClick = { showGarage = true },
+                                onClick = { showGarage() },
                                 shape = RoundedCornerShape(16.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                                 colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color.Black.copy(alpha = 0.3f), contentColor = Color.White),
-                                modifier = Modifier.height(32.dp).width(130.dp)
+                                modifier = Modifier.height(32.dp).width(90.dp)
                             ) {
                                 Icon(Icons.Default.Garage, null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Mi Garaje", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                Text("Garaje", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -1416,9 +1919,9 @@ fun MaintenanceApp(viewModel: MaintenanceViewModel = viewModel()) {
                         Text("FICHA TÉCNICA (SPECS)", fontWeight = FontWeight.ExtraBold, color = Color.DarkGray, fontSize = 14.sp, letterSpacing = 1.sp)
                         HelpIcon("Ficha Técnica", "Mantén actualizados los datos de tu moto para que las alertas de mantenimiento sean precisas.")
                     }
-                    IconButton(onClick = { showEditVehicle = true }, modifier = Modifier.size(24.dp)) { Icon(Icons.Default.Edit, null, tint = PrimarySlate, modifier = Modifier.size(16.dp)) }
+                    IconButton(onClick = { onEditVehicle() }, modifier = Modifier.size(24.dp)) { Icon(Icons.Default.Edit, null, tint = PrimarySlate, modifier = Modifier.size(16.dp)) }
                 }
-                Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).clickable { showEditVehicle = true }, colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(24.dp), border = BorderStroke(1.dp, Color.LightGray.copy(alpha = 0.5f))) {
+                Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).clickable { onEditVehicle() }, colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(24.dp), border = BorderStroke(1.dp, Color.LightGray.copy(alpha = 0.5f))) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -1452,6 +1955,7 @@ fun MaintenanceApp(viewModel: MaintenanceViewModel = viewModel()) {
                     else viewModel.documents.forEach { doc -> 
                         LegalDocumentCard(
                             doc, 
+                            viewModel = viewModel,
                             onUpdateDate = { newDate -> 
                                 viewModel.updateDocument(doc, newDate, context)
                                 // Abrir calendario automáticamente al actualizar fecha
@@ -1465,7 +1969,8 @@ fun MaintenanceApp(viewModel: MaintenanceViewModel = viewModel()) {
                             }, 
                             onUpdatePdf = { viewModel.updateDocumentPdf(doc, it, context) }, 
                             onOpenPdf = { viewModel.activePdfPath = it },
-                            onToggle = { viewModel.toggleDocument(doc, context) }
+                            onToggle = { viewModel.toggleDocument(doc, context) },
+                            onAddRecord = { record -> viewModel.addLegalRecord(doc, record, context) }
                         ) 
                     } 
                 }
@@ -1487,8 +1992,9 @@ fun MaintenanceApp(viewModel: MaintenanceViewModel = viewModel()) {
                         viewModel.tasks.forEach { task -> 
                             MaintenanceCard(
                                 task = task, 
+                                viewModel = viewModel,
                                 onDone = { record -> viewModel.markAsDone(task, record, context) }, 
-                                onEdit = { editingTask = it },
+                                onEdit = { onEditTask(it) },
                                 onDelete = { viewModel.removeTask(task, context) }
                             ) 
                         } 
@@ -1498,35 +2004,76 @@ fun MaintenanceApp(viewModel: MaintenanceViewModel = viewModel()) {
                 Spacer(modifier = Modifier.height(24.dp))
                 Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("TALLERES DE CONFIANZA", fontWeight = FontWeight.ExtraBold, color = Color.DarkGray, fontSize = 15.sp, letterSpacing = 1.sp)
-                    IconButton(onClick = { showAddWorkshop = true }) { Icon(Icons.Default.Add, null, tint = viewModel.appThemeColor) }
+                    IconButton(onClick = { showAddWorkshop() }) { Icon(Icons.Default.Add, null, tint = viewModel.appThemeColor) }
                 }
                 
                 if (viewModel.trustedWorkshops.isEmpty()) {
                     Text("No has guardado talleres aún.", modifier = Modifier.padding(horizontal = 20.dp), color = Color.Gray, fontSize = 12.sp)
                 } else {
-                    Column(modifier = Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(modifier = Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         viewModel.trustedWorkshops.forEach { workshop ->
                             Card(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.fillMaxWidth().shadow(4.dp, RoundedCornerShape(24.dp)),
                                 colors = CardDefaults.cardColors(containerColor = Color.White),
-                                shape = RoundedCornerShape(16.dp),
-                                border = BorderStroke(1.dp, Color.LightGray.copy(alpha = 0.3f))
+                                shape = RoundedCornerShape(24.dp)
                             ) {
-                                Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Default.Handyman, null, tint = viewModel.appThemeColor)
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(workshop.name, fontWeight = FontWeight.Bold)
-                                        if (workshop.address.isNotBlank()) Text(workshop.address, fontSize = 12.sp, color = Color.Gray)
-                                        if (workshop.phone.isNotBlank()) Text(workshop.phone, fontSize = 12.sp, color = PrimarySlate, fontWeight = FontWeight.Bold)
-                                    }
-                                    if (workshop.phone.isNotBlank()) {
-                                        IconButton(onClick = { context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${workshop.phone}"))) }) { 
-                                            Icon(Icons.Default.Phone, null, tint = StatusGreen) 
+                                Column(modifier = Modifier.padding(16.dp)) {
+                                    // Fila 1: Información
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Box(modifier = Modifier.size(48.dp).clip(RoundedCornerShape(12.dp)).background(viewModel.appThemeColor.copy(alpha = 0.1f)), contentAlignment = Alignment.Center) {
+                                            Icon(Icons.Default.Handyman, null, tint = viewModel.appThemeColor, modifier = Modifier.size(24.dp))
+                                        }
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(workshop.name, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                                            if (workshop.address.isNotBlank()) Text(workshop.address, fontSize = 13.sp, color = Color.Gray, maxLines = 1)
+                                            if (workshop.phone.isNotBlank()) Text(workshop.phone, fontSize = 13.sp, color = PrimarySlate, fontWeight = FontWeight.Bold)
                                         }
                                     }
-                                    IconButton(onClick = { viewModel.removeWorkshop(workshop, context) }) { 
-                                        Icon(Icons.Default.Delete, null, tint = Color.LightGray) 
+
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    HorizontalDivider(thickness = 0.5.dp, color = Color.LightGray.copy(alpha = 0.3f))
+
+                                    // Fila 2: Acciones
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                        horizontalArrangement = Arrangement.End,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        // Botón Compartir
+                                        IconButton(onClick = {
+                                            val shareText = "Taller: ${workshop.name}\nDirección: ${workshop.address}\nTel: ${workshop.phone}\nEnviado desde Motoride"
+                                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                putExtra(Intent.EXTRA_TEXT, shareText)
+                                                type = "text/plain"
+                                            }
+                                            context.startActivity(Intent.createChooser(sendIntent, "Compartir Taller"))
+                                        }) {
+                                            Icon(Icons.Default.Share, null, tint = Color.Gray, modifier = Modifier.size(20.dp))
+                                        }
+
+                                        // Botón Navegar (si hay dirección/coords)
+                                        if (workshop.address.isNotBlank()) {
+                                            IconButton(onClick = {
+                                                val gmmIntentUri = Uri.parse("google.navigation:q=${Uri.encode(workshop.address)}")
+                                                val mapIntent = Intent(Intent.ACTION_VIEW, gmmIntentUri).apply { setPackage("com.google.android.apps.maps") }
+                                                context.startActivity(mapIntent)
+                                            }) {
+                                                Icon(Icons.Default.Directions, null, tint = PrimarySlate, modifier = Modifier.size(22.dp))
+                                            }
+                                        }
+
+                                        // Botón Llamar
+                                        if (workshop.phone.isNotBlank()) {
+                                            IconButton(onClick = { context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${workshop.phone}"))) }) {
+                                                Icon(Icons.Default.Phone, null, tint = StatusGreen, modifier = Modifier.size(22.dp))
+                                            }
+                                        }
+
+                                        // Botón Eliminar
+                                        IconButton(onClick = { viewModel.removeWorkshop(workshop, context) }) {
+                                            Icon(Icons.Default.Delete, null, tint = Color.LightGray.copy(alpha = 0.8f), modifier = Modifier.size(20.dp))
+                                        }
                                     }
                                 }
                             }
@@ -1539,103 +2086,6 @@ fun MaintenanceApp(viewModel: MaintenanceViewModel = viewModel()) {
             }
         }
     }
-    if (showAddWorkshop) {
-        AddWorkshopDialog(
-            onDismiss = { showAddWorkshop = false },
-            onConfirm = { name, phone, address, notes ->
-                viewModel.addWorkshop(TrustedWorkshop(name = name.uppercase(), phone = phone, address = address.uppercase(), notes = notes.uppercase()), context)
-                showAddWorkshop = false
-            }
-        )
-    }
-    if (showOdometerEdit) OdometerEditDialog(onDismiss = { showOdometerEdit = false }, currentKm = viewModel.selectedVehicle?.odometer ?: 0, onConfirm = { viewModel.updateOdometer(it, context); showOdometerEdit = false })
-    if (adjustingProfile && adjustImageUri != null) ImageAdjustDialog(uri = adjustImageUri!!, onDismiss = { adjustingProfile = false }, onConfirm = { s, o -> viewModel.profileImageUri = adjustImageUri; viewModel.profileScale = s; viewModel.profileOffset = o; viewModel.savePrefs(context); viewModel.backupToCloud(context, silent = true); adjustingProfile = false })
-    if (adjustingBike && adjustImageUri != null) {
-        ImageAdjustDialog(uri = adjustImageUri!!, onDismiss = { adjustingBike = false }, onConfirm = { s, o -> 
-            viewModel.selectedVehicle?.let { v ->
-                // Convert Uri to Base64 for the vehicle
-                val inputStream = context.contentResolver.openInputStream(adjustImageUri!!)
-                val bitmap = android.graphics.BitmapFactory.decodeStream(inputStream)
-                val out = java.io.ByteArrayOutputStream()
-                bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, out)
-                val base64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.DEFAULT)
-                viewModel.updateVehicle(v.copy(imageBase64 = base64, imageScale = s, imageOffsetX = o.x, imageOffsetY = o.y), context)
-            }
-            adjustingBike = false 
-        })
-    }
-    if (showAddDialog) {
-        val initialKm = viewModel.selectedVehicle?.odometer?.toString() ?: "0"
-        AddTaskDialog(
-            onDismiss = { showAddDialog = false }, 
-            onConfirmKm = { n: String, i: Int, m: Int, mo: Int -> viewModel.addTask(n, i, m, mo); viewModel.autoSync(context); showAddDialog = false }, 
-            onConfirmTime = { n: String, d: LocalDate, mo: Int -> 
-                viewModel.addTaskTime(n, d, mo)
-                viewModel.autoSync(context)
-                // Abrir calendario automáticamente
-                val intent = Intent(Intent.ACTION_INSERT)
-                    .setData(CalendarContract.Events.CONTENT_URI)
-                    .putExtra(CalendarContract.Events.TITLE, "Motoride: Revisión $n")
-                    .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
-                    .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, d.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli())
-                    .putExtra(CalendarContract.Events.DESCRIPTION, "Meta de mantenimiento programada en Motoride.")
-                context.startActivity(intent)
-                showAddDialog = false 
-            },
-            themeColor = viewModel.appThemeColor,
-            initialBikeMileage = initialKm
-        )
-    }
-    if (showInsuranceEdit) InsuranceEditDialog(onDismiss = { showInsuranceEdit = false }, currentName = viewModel.selectedVehicle?.insuranceName ?: "", currentPhone = viewModel.selectedVehicle?.insurancePhone ?: "", currentPdf = viewModel.selectedVehicle?.insurancePdfUri?.let { Uri.parse(it) }, onConfirm = { n, p, pdf -> viewModel.selectedVehicle?.let { viewModel.updateVehicle(it.copy(insuranceName = n, insurancePhone = p, insurancePdfUri = pdf?.toString()), context) }; showInsuranceEdit = false })
-    if (showManualEdit) ManualEditDialog(
-        onDismiss = { showManualEdit = false }, 
-        currentUrl = viewModel.selectedVehicle?.manualUrl ?: "", 
-        currentPdf = viewModel.selectedVehicle?.manualPdfUri?.let { Uri.parse(it) }, 
-        onImportUrl = { urlStr ->
-            viewModel.selectedVehicle?.let { v ->
-                viewModel.downloadManual(v, urlStr, context) { showManualEdit = false }
-            }
-        },
-        onConfirm = { url, pdf -> 
-            viewModel.selectedVehicle?.let { v ->
-                viewModel.viewModelScope.launch {
-                    val localPath = pdf?.let { viewModel.copyUriToInternal(it, context, "manual_${v.id}.pdf") } ?: v.manualPdfUri
-                    val finalUrl = if (url.isNotBlank() && !url.startsWith("http")) "https://$url" else url
-                    viewModel.updateVehicle(v.copy(manualUrl = finalUrl, manualPdfUri = localPath), context)
-                }
-            }
-            showManualEdit = false 
-        }
-    )
-    if (showSettings) SettingsDialog(onDismiss = { showSettings = false }, viewModel = viewModel)
-    if (showHelp) HelpDialog(onDismiss = { showHelp = false })
-    if (showGarage) GarageDialog(onDismiss = { showGarage = false }, viewModel = viewModel)
-    if (showEditVehicle) {
-        viewModel.selectedVehicle?.let { v ->
-            AddVehicleDialog(
-                onDismiss = { showEditVehicle = false },
-                onConfirm = { n, b, m, p, y, oil, oct, pfs, pfl, prs, prl, df, dr -> 
-                    viewModel.updateVehicle(v.copy(name = n, brand = b, model = m, plate = p, year = y, oilType = oil, octane = oct, tirePressureFrontSolo = pfs, tirePressureFrontLoad = pfl, tirePressureRearSolo = prs, tirePressureRearLoad = prl, frontTireDot = df, rearTireDot = dr), context)
-                    showEditVehicle = false 
-                },
-                initialName = v.name, initialBrand = v.brand, initialModel = v.model, initialPlate = v.plate, initialYear = v.year, initialOil = v.oilType, initialOctane = v.octane, initialPfSolo = v.tirePressureFrontSolo, initialPfLoad = v.tirePressureFrontLoad, initialPrSolo = v.tirePressureRearSolo, initialPrLoad = v.tirePressureRearLoad, initialDotF = v.frontTireDot, initialDotR = v.rearTireDot
-            )
-        }
-    }
-    if (showDataPrivacy) DataPrivacyDialog(onDismiss = { showDataPrivacy = false })
-    if (showAbout) AboutDialog(onDismiss = { showAbout = false })
-    if (showHealthDetails) HealthDetailsDialog(onDismiss = { showHealthDetails = false }, viewModel = viewModel)
-    if (editingTask != null) {
-        EditTaskDialog(
-            task = editingTask!!,
-            onDismiss = { editingTask = null },
-            onConfirm = { updatedTask -> 
-                viewModel.updateTask(updatedTask)
-                viewModel.autoSync(context)
-                editingTask = null 
-            }
-        )
-    }
 }
 
 @Composable
@@ -1644,11 +2094,11 @@ fun GarageDialog(onDismiss: () -> Unit, viewModel: MaintenanceViewModel) {
     val context = LocalContext.current
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Mi Garaje", fontWeight = FontWeight.Black) },
+        title = { Text("Garaje", fontWeight = FontWeight.Black) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 LazyColumn(modifier = Modifier.heightIn(max = 300.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(viewModel.vehicles) { vehicle ->
+                    items(items = viewModel.vehicles, key = { it.id }) { vehicle ->
                         Card(
                             onClick = { viewModel.selectVehicle(vehicle.id, context); onDismiss() },
                             colors = CardDefaults.cardColors(containerColor = if (viewModel.selectedVehicleId == vehicle.id) viewModel.appThemeColor.copy(alpha = 0.1f) else Color.White),
@@ -1769,18 +2219,60 @@ fun OdometerEditDialog(onDismiss: () -> Unit, currentKm: Int, onConfirm: (Int) -
     AlertDialog(onDismissRequest = onDismiss, title = { Text("Actualizar Kilometraje Total") }, text = { OutlinedTextField(value = km, onValueChange = { if (it.all { c -> c.isDigit() }) km = it }, label = { Text("Kilometraje Actual") }, modifier = Modifier.fillMaxWidth(), keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number)) }, confirmButton = { Button(onClick = { onConfirm(km.toIntOrNull() ?: currentKm) }) { Text("Guardar") } })
 }
 
+
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun QuickDestButton(icon: ImageVector, label: String, address: String, modifier: Modifier, onLongClick: () -> Unit) {
+    val context = LocalContext.current
+    Card(
+        modifier = modifier
+            .height(65.dp)
+            .combinedClickable(
+                onClick = {
+                    if (address.isNotBlank()) {
+                        val gmmIntentUri = Uri.parse("google.navigation:q=${Uri.encode(address)}")
+                        val mapIntent = Intent(Intent.ACTION_VIEW, gmmIntentUri).apply { setPackage("com.google.android.apps.maps") }
+                        context.startActivity(mapIntent)
+                    } else {
+                        Toast.makeText(context, "Mantén presionado para configurar", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onLongClick = onLongClick
+            ),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+        border = BorderStroke(1.dp, Color.LightGray.copy(alpha = 0.5f))
+    ) {
+        Row(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(modifier = Modifier.size(36.dp).clip(CircleShape).background(PrimarySlate.copy(alpha = 0.1f)), contentAlignment = Alignment.Center) {
+                Icon(icon, null, tint = PrimarySlate, modifier = Modifier.size(20.dp))
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(label, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.Gray, maxLines = 1)
+                Text(if (address.isBlank()) "Sin configurar" else "IR AHORA", fontSize = 13.sp, fontWeight = FontWeight.Black, color = if (address.isBlank()) Color.LightGray else PrimarySlate)
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TouringScreen(viewModel: MaintenanceViewModel, onEditInsurance: () -> Unit) {
     val context = LocalContext.current
     var userLocation by remember { mutableStateOf<LatLng?>(null) }
     var showHistory by remember { mutableStateOf(false) }
+    var showChecklist by remember { mutableStateOf(false) }
+    var showSaveFavDialog by remember { mutableStateOf<String?>(null) } // "home" o "work"
+    var showMedicalEdit by remember { mutableStateOf(false) }
     
     // Estados para dirección estructurada
     val addressTypes = listOf("Calle", "Carrera", "Avenida", "Transversal", "Diagonal")
     var selectedType by remember { mutableStateOf(addressTypes[0]) }
     var addrNum1 by remember { mutableStateOf("") }
     var addrNum2 by remember { mutableStateOf("") }
+    var addrNum3 by remember { mutableStateOf("") }
     var addrCity by remember { mutableStateOf("") }
     var typeMenuExpanded by remember { mutableStateOf(false) }
 
@@ -1799,21 +2291,50 @@ fun TouringScreen(viewModel: MaintenanceViewModel, onEditInsurance: () -> Unit) 
     }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        // --- CLIMA ARRIBA ---
+        // --- FICHA MÉDICA S.O.S (Nuevo) ---
         if (!showHistory) {
             Card(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).clickable { showMedicalEdit = true },
+                shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = Color.White),
-                elevation = CardDefaults.cardElevation(2.dp)
+                border = BorderStroke(2.dp, StatusRed.copy(alpha = 0.5f))
             ) {
-                Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Cloud, "Clima", tint = PrimarySlate, modifier = Modifier.size(32.dp))
-                    Spacer(modifier = Modifier.width(16.dp))
-                    Column {
-                        Text("Clima en Ruta", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.Gray)
-                        Text("Cielo Nublado", fontSize = 16.sp, fontWeight = FontWeight.Black)
-                        Text("10% Prob. Lluvia", fontSize = 12.sp, color = StatusGreen)
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(modifier = Modifier.size(40.dp).clip(CircleShape).background(StatusRed), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.Emergency, null, tint = Color.White, modifier = Modifier.size(24.dp))
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("FICHA MÉDICA S.O.S", fontSize = 11.sp, fontWeight = FontWeight.Black, color = StatusRed, letterSpacing = 1.sp)
+                            Text("Información de Vida", fontSize = 18.sp, fontWeight = FontWeight.Black)
+                        }
+                        Icon(Icons.Default.Edit, null, tint = Color.Gray, modifier = Modifier.size(20.dp))
+                    }
+                    
+                    Spacer(modifier = Modifier.height(16.dp))
+                    
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MedicalBadge("GS: ${viewModel.bloodType.ifBlank { "---" }}", StatusRed, Modifier.weight(1f))
+                        MedicalBadge("ALERGIAS: ${viewModel.allergies.ifBlank { "NINGUNA" }}", Color.DarkGray, Modifier.weight(2f))
+                    }
+                    
+                    Spacer(modifier = Modifier.height(12.dp))
+                    
+                    Surface(color = Color(0xFFF8F9FA), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                        Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.ContactPhone, null, tint = Color.Gray, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text("CONTACTO DE EMERGENCIA:", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = Color.Gray)
+                                Text(viewModel.emergencyContactName.ifBlank { "No configurado" }, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                                if (viewModel.emergencyContactPhone.isNotBlank()) {
+                                    Text(viewModel.emergencyContactPhone, fontSize = 13.sp, color = PrimarySlate, fontWeight = FontWeight.Black, modifier = Modifier.clickable {
+                                        context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${viewModel.emergencyContactPhone}")))
+                                    })
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1823,9 +2344,10 @@ fun TouringScreen(viewModel: MaintenanceViewModel, onEditInsurance: () -> Unit) 
                 InsuranceCard(
                     name = viewModel.selectedVehicle?.insuranceName ?: "",
                     phone = viewModel.selectedVehicle?.insurancePhone ?: "",
-                    pdfUri = viewModel.selectedVehicle?.insurancePdfUri?.let { Uri.parse(it) },
+                    pdfUri = viewModel.selectedVehicle?.insurancePdfUri,
                     themeColor = viewModel.appThemeColor,
-                    onClick = { onEditInsurance() } // Se habilita la edición desde aquí
+                    onOpenPdf = { viewModel.activePdfPath = it },
+                    onClick = { onEditInsurance() } 
                 )
 
                 Row(modifier = Modifier.padding(start = 20.dp, top = 28.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1833,40 +2355,90 @@ fun TouringScreen(viewModel: MaintenanceViewModel, onEditInsurance: () -> Unit) 
                     HelpIcon("Rutas", "Guarda tu ubicación de parqueo y planifica rutas. La app te guiará de regreso a tu moto.")
                 }
                 Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Button(
-                        onClick = {
-                            userLocation?.let { 
-                                viewModel.parkingLocation = it
-                                viewModel.savePrefs(context)
-                                Toast.makeText(context, "📍 Ubicación de la moto guardada", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = viewModel.appThemeColor),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.Default.PinDrop, null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Parqueé Aquí", fontSize = 12.sp)
-                    }
-                    
-                    if (viewModel.parkingLocation != null) {
+                    if (viewModel.parkingLocation == null) {
                         Button(
                             onClick = {
-                                viewModel.parkingLocation?.let {
-                                    val gmmIntentUri = Uri.parse("google.navigation:q=${it.latitude},${it.longitude}&mode=w")
+                                userLocation?.let { 
+                                    viewModel.parkingLocation = it
+                                    viewModel.savePrefs(context)
+                                    Toast.makeText(context, "📍 Ubicación de la moto guardada", Toast.LENGTH_SHORT).show()
+                                } ?: Toast.makeText(context, "Buscando GPS...", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = viewModel.appThemeColor),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Default.PinDrop, null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Parqueé Aquí", fontSize = 12.sp)
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                viewModel.parkingLocation?.let { loc ->
+                                    val gmmIntentUri = Uri.parse("google.navigation:q=${loc.latitude},${loc.longitude}&mode=w")
                                     val mapIntent = Intent(Intent.ACTION_VIEW, gmmIntentUri).apply { setPackage("com.google.android.apps.maps") }
                                     context.startActivity(mapIntent)
                                 }
                             },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1.5f),
                             colors = ButtonDefaults.buttonColors(containerColor = StatusGreen),
                             shape = RoundedCornerShape(12.dp)
                         ) {
                             Icon(Icons.Default.DirectionsWalk, null)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("¿Mi Moto?", fontSize = 12.sp)
+                            Text("Buscar mi Moto", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
+                        
+                        IconButton(
+                            onClick = { 
+                                viewModel.parkingLocation = null
+                                viewModel.savePrefs(context)
+                                Toast.makeText(context, "Parqueo liberado", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.background(Color.LightGray.copy(alpha = 0.2f), CircleShape)
+                        ) {
+                            Icon(Icons.Default.NoMeetingRoom, null, tint = Color.Gray)
+                        }
+                    }
+                }
+
+                Row(modifier = Modifier.padding(start = 20.dp, top = 16.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("DESTINOS RÁPIDOS", fontWeight = FontWeight.ExtraBold, color = Color.DarkGray, fontSize = 15.sp, letterSpacing = 1.sp)
+                }
+
+                Column(modifier = Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        QuickDestButton(
+                            icon = Icons.Default.Home,
+                            label = "CASA",
+                            address = viewModel.homeAddress,
+                            modifier = Modifier.weight(1f),
+                            onLongClick = { showSaveFavDialog = "home" }
+                        )
+                        QuickDestButton(
+                            icon = Icons.Default.Work,
+                            label = "TRABAJO",
+                            address = viewModel.workAddress,
+                            modifier = Modifier.weight(1f),
+                            onLongClick = { showSaveFavDialog = "work" }
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        QuickDestButton(
+                            icon = Icons.Default.Stars,
+                            label = viewModel.favName3,
+                            address = viewModel.favAddress3,
+                            modifier = Modifier.weight(1f),
+                            onLongClick = { showSaveFavDialog = "fav3" }
+                        )
+                        QuickDestButton(
+                            icon = Icons.Default.Favorite,
+                            label = viewModel.favName4,
+                            address = viewModel.favAddress4,
+                            modifier = Modifier.weight(1f),
+                            onLongClick = { showSaveFavDialog = "fav4" }
+                        )
                     }
                 }
         Card(
@@ -1909,7 +2481,14 @@ fun TouringScreen(viewModel: MaintenanceViewModel, onEditInsurance: () -> Unit) 
                     OutlinedTextField(
                         value = addrNum2,
                         onValueChange = { addrNum2 = it },
-                        label = { Text("# Detalle") },
+                        label = { Text("#") },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    OutlinedTextField(
+                        value = addrNum3,
+                        onValueChange = { addrNum3 = it },
+                        label = { Text("-") },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
                     )
@@ -1925,17 +2504,21 @@ fun TouringScreen(viewModel: MaintenanceViewModel, onEditInsurance: () -> Unit) 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
-                            if (addrNum1.isNotBlank() && addrCity.isNotBlank()) {
-                                val fullDestination = "$selectedType $addrNum1 # $addrNum2, $addrCity"
+                            if (addrNum1.isNotBlank() && addrNum2.isNotBlank() && addrCity.isNotBlank()) {
+                                val fullDestination = "${selectedType.uppercase()} $addrNum1 # $addrNum2 - $addrNum3, ${addrCity.uppercase()}"
                                 viewModel.addTrip(Trip(origin = "Ubicación Actual", destination = fullDestination), context)
-                                val gmmIntentUri = Uri.parse("google.navigation:q=$fullDestination")
+                                
+                                // Codificar la dirección para que sea un URI válido y Google Maps la entienda bien
+                                val encodedDest = Uri.encode(fullDestination)
+                                val gmmIntentUri = Uri.parse("google.navigation:q=$encodedDest")
                                 val mapIntent = Intent(Intent.ACTION_VIEW, gmmIntentUri).apply { 
                                     setPackage("com.google.android.apps.maps") 
                                 }
                                 try {
                                     context.startActivity(mapIntent)
                                 } catch (e: Exception) {
-                                    val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/maps/dir/?api=1&destination=$fullDestination"))
+                                    // Fallback usando el esquema de URL universal de Google Maps
+                                    val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/maps/dir/?api=1&destination=$encodedDest"))
                                     context.startActivity(webIntent)
                                 }
                             } else {
@@ -2064,8 +2647,135 @@ fun TouringScreen(viewModel: MaintenanceViewModel, onEditInsurance: () -> Unit) 
                 Spacer(modifier = Modifier.height(12.dp))
             }
         }
+        if (showSaveFavDialog != null) {
+            var newAddr by remember { mutableStateOf("") }
+            var newName by remember { mutableStateOf("") }
+            
+            // Inicializar valores según el destino seleccionado
+            LaunchedEffect(showSaveFavDialog) {
+                when(showSaveFavDialog) {
+                    "home" -> { newAddr = viewModel.homeAddress; newName = "CASA" }
+                    "work" -> { newAddr = viewModel.workAddress; newName = "TRABAJO" }
+                    "fav3" -> { newAddr = viewModel.favAddress3; newName = viewModel.favName3 }
+                    "fav4" -> { newAddr = viewModel.favAddress4; newName = viewModel.favName4 }
+                }
+            }
+
+            AlertDialog(
+                onDismissRequest = { showSaveFavDialog = null },
+                title = { Text("Configurar Destino", fontWeight = FontWeight.Black) },
+                text = { 
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (showSaveFavDialog == "fav3" || showSaveFavDialog == "fav4") {
+                            OutlinedTextField(
+                                value = newName, 
+                                onValueChange = { newName = it.uppercase() }, 
+                                label = { Text("Nombre del Destino") }, 
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                        }
+                        
+                        OutlinedTextField(
+                            value = newAddr, 
+                            onValueChange = { newAddr = it }, 
+                            label = { Text("Dirección o Coordenadas") }, 
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            placeholder = { Text("Ej: Calle 10 # 5-20 o 4.60,-74.08") }
+                        )
+
+                        Button(
+                            onClick = {
+                                userLocation?.let { 
+                                    newAddr = "${it.latitude},${it.longitude}"
+                                    Toast.makeText(context, "📍 Ubicación GPS capturada", Toast.LENGTH_SHORT).show()
+                                } ?: Toast.makeText(context, "Buscando GPS...", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = PrimarySlate.copy(alpha = 0.1f), contentColor = PrimarySlate)
+                        ) {
+                            Icon(Icons.Default.MyLocation, null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Usar mi ubicación actual")
+                        }
+                        Text("La ubicación GPS guardará las coordenadas exactas de donde estás ahora.", fontSize = 11.sp, color = Color.Gray)
+                    }
+                },
+                confirmButton = { 
+                    Button(onClick = { 
+                        when(showSaveFavDialog) {
+                            "home" -> viewModel.homeAddress = newAddr
+                            "work" -> viewModel.workAddress = newAddr
+                            "fav3" -> { viewModel.favAddress3 = newAddr; viewModel.favName3 = newName }
+                            "fav4" -> { viewModel.favAddress4 = newAddr; viewModel.favName4 = newName }
+                        }
+                        viewModel.savePrefs(context)
+                        showSaveFavDialog = null 
+                    }) { Text("Guardar") } 
+                },
+                dismissButton = { TextButton(onClick = { showSaveFavDialog = null }) { Text("Cancelar") } }
+            )
+        }
+
+        if (showChecklist) {
+            InspectionChecklistDialog(onDismiss = { showChecklist = false })
+        }
+        
+        if (showMedicalEdit) {
+            MedicalInfoDialog(
+                onDismiss = { showMedicalEdit = false },
+                viewModel = viewModel
+            )
+        }
     }
 }
+
+@Composable
+fun MedicalBadge(text: String, color: Color, modifier: Modifier = Modifier) {
+    Surface(color = color.copy(alpha = 0.1f), shape = RoundedCornerShape(8.dp), modifier = modifier) {
+        Text(text, modifier = Modifier.padding(8.dp), fontSize = 11.sp, fontWeight = FontWeight.Bold, color = color, textAlign = TextAlign.Center)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MedicalInfoDialog(onDismiss: () -> Unit, viewModel: MaintenanceViewModel) {
+    var blood by remember { mutableStateOf(viewModel.bloodType) }
+    var allergies by remember { mutableStateOf(viewModel.allergies) }
+    var contactName by remember { mutableStateOf(viewModel.emergencyContactName) }
+    var contactPhone by remember { mutableStateOf(viewModel.emergencyContactPhone) }
+    val context = LocalContext.current
+    
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Información Médica S.O.S", fontWeight = FontWeight.Black) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Esta información es vital en caso de emergencia durante tus rutas.", fontSize = 13.sp, color = Color.Gray)
+                OutlinedTextField(value = blood, onValueChange = { blood = it.uppercase() }, label = { Text("Tipo de Sangre (RH)") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = allergies, onValueChange = { allergies = it.uppercase() }, label = { Text("Alergias") }, modifier = Modifier.fillMaxWidth())
+                HorizontalDivider()
+                Text("Contacto de Emergencia", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                OutlinedTextField(value = contactName, onValueChange = { contactName = it.uppercase() }, label = { Text("Nombre del Contacto") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = contactPhone, onValueChange = { if (it.all { c -> c.isDigit() }) contactPhone = it }, label = { Text("Teléfono de Emergencia") }, modifier = Modifier.fillMaxWidth(), keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Phone))
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                viewModel.bloodType = blood
+                viewModel.allergies = allergies
+                viewModel.emergencyContactName = contactName
+                viewModel.emergencyContactPhone = contactPhone
+                viewModel.savePrefs(context)
+                onDismiss()
+            }) { Text("Guardar Ficha") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } }
+    )
+}
+
 
 @Composable
 fun AddWorkshopDialog(onDismiss: () -> Unit, onConfirm: (String, String, String, String) -> Unit) {
@@ -2074,18 +2784,56 @@ fun AddWorkshopDialog(onDismiss: () -> Unit, onConfirm: (String, String, String,
     var address by remember { mutableStateOf("") }
     var notes by remember { mutableStateOf("") }
     
+    val context = LocalContext.current
+    val fusedLocationClient = remember { LocationServices.getFusedLocationProviderClient(context) }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Nuevo Taller de Confianza") },
+        title = { Text("Nuevo Taller de Confianza", fontWeight = FontWeight.Black) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = name, onValueChange = { name = it.uppercase() }, label = { Text("Nombre del Taller") }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = phone, onValueChange = { if (it.all { c -> c.isDigit() }) phone = it }, label = { Text("Teléfono") }, modifier = Modifier.fillMaxWidth(), keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Phone))
-                OutlinedTextField(value = address, onValueChange = { address = it.uppercase() }, label = { Text("Dirección") }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = notes, onValueChange = { notes = it.uppercase() }, label = { Text("Notas") }, modifier = Modifier.fillMaxWidth())
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(value = name, onValueChange = { name = it.uppercase() }, label = { Text("Nombre del Taller") }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
+                OutlinedTextField(value = phone, onValueChange = { if (it.all { c -> c.isDigit() }) phone = it }, label = { Text("Teléfono") }, modifier = Modifier.fillMaxWidth(), keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Phone), shape = RoundedCornerShape(12.dp))
+                
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = address, 
+                        onValueChange = { address = it.uppercase() }, 
+                        label = { Text("Dirección o Coordenadas") }, 
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        placeholder = { Text("Ej: Calle 10 # 5-20") }
+                    )
+                    
+                    Button(
+                        onClick = {
+                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                                fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
+                                    if (loc != null) {
+                                        address = "${loc.latitude},${loc.longitude}"
+                                        Toast.makeText(context, "📍 Ubicación capturada", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        Toast.makeText(context, "No se pudo obtener ubicación. Activa el GPS.", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            } else {
+                                Toast.makeText(context, "Permiso de ubicación denegado", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = PrimarySlate.copy(alpha = 0.1f), contentColor = PrimarySlate)
+                    ) {
+                        Icon(Icons.Default.MyLocation, null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Usar mi ubicación actual")
+                    }
+                }
+
+                OutlinedTextField(value = notes, onValueChange = { notes = it.uppercase() }, label = { Text("Notas (Ej: Especialista en frenos)") }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
             }
         },
-        confirmButton = { Button(onClick = { onConfirm(name, phone, address, notes) }) { Text("Guardar") } },
+        confirmButton = { Button(onClick = { onConfirm(name, phone, address, notes) }, shape = RoundedCornerShape(12.dp)) { Text("Guardar Taller") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } }
     )
 }
@@ -2107,11 +2855,32 @@ fun PoiLargeButton(icon: androidx.compose.ui.graphics.vector.ImageVector, label:
     }
 }
 
+
 @Composable
 fun FinanceScreen(viewModel: MaintenanceViewModel) {
     var showFuelDialog by remember { mutableStateOf(false) }
+    var updatingLog by remember { mutableStateOf<FuelLog?>(null) }
     val context = LocalContext.current
-    val totalMaintenance = viewModel.tasks.sumOf { it.history.sumOf { (it.partCost.toDoubleOrNull() ?: 0.0) + (it.laborCost.toDoubleOrNull() ?: 0.0) } }
+
+    val fuelPhotoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null && updatingLog != null) {
+            try {
+                val inputStream = context.contentResolver.openInputStream(uri)
+                val originalBitmap = BitmapFactory.decodeStream(inputStream)
+                val out = ByteArrayOutputStream()
+                originalBitmap.compress(Bitmap.CompressFormat.JPEG, 50, out)
+                val jpegBytes = out.toByteArray()
+                out.reset()
+                val gzipOut = GZIPOutputStream(out)
+                gzipOut.write(jpegBytes)
+                gzipOut.close()
+                val photoBase64 = Base64.encodeToString(out.toByteArray(), Base64.DEFAULT)
+                viewModel.updateFuelLogPhoto(updatingLog!!, photoBase64, context)
+                updatingLog = null
+            } catch (e: Exception) { Toast.makeText(context, "Error al procesar foto", Toast.LENGTH_SHORT).show() }
+        }
+    }
+    val totalMaintenance = viewModel.tasks.sumOf { task -> task.history.sumOf { record -> (record.partCost.toDoubleOrNull() ?: 0.0) + (record.laborCost.toDoubleOrNull() ?: 0.0) } }
     val totalFuel = viewModel.fuelLogs.sumOf { it.totalCost }
     val monthlyData = viewModel.getMonthlyExpenses()
     
@@ -2122,13 +2891,13 @@ fun FinanceScreen(viewModel: MaintenanceViewModel) {
     val avgEfficiency = if (viewModel.fuelLogs.size >= 2) {
         val totalKm = viewModel.fuelLogs.first().mileage - viewModel.fuelLogs.last().mileage
         val totalLiters = viewModel.fuelLogs.drop(1).sumOf { it.liters }
-        if (totalLiters > 0) String.format("%.1f km/L", totalKm / totalLiters) else "---"
+        if (totalLiters > 0) String.format(java.util.Locale.US, "%.1f km/L", totalKm / totalLiters) else "---"
     } else "Faltan datos"
 
     val costPerKm = if (viewModel.fuelLogs.size >= 2) {
         val totalKm = viewModel.fuelLogs.first().mileage - viewModel.fuelLogs.last().mileage
         val totalCost = viewModel.fuelLogs.drop(1).sumOf { it.totalCost }
-        if (totalKm > 0) "$${String.format("%.0f", totalCost / totalKm)} / km" else "---"
+        if (totalKm > 0) "$${String.format(java.util.Locale.US, "%.0f", totalCost / totalKm)} / km" else "---"
     } else "---"
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
@@ -2168,12 +2937,12 @@ fun FinanceScreen(viewModel: MaintenanceViewModel) {
                     }
                     Spacer(modifier = Modifier.height(8.dp))
                     val top = efficiencyRanking.first()
-                    Text("Con ${top.first} tu moto rinde ${String.format("%.1f", top.second)} km/L", fontSize = 14.sp)
+                    Text("Con ${top.first} tu moto rinde ${String.format(java.util.Locale.US, "%.1f", top.second)} km/L", fontSize = 14.sp)
                 }
             }
         }
 
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) { FinanceStatCard("Mantenimiento", "$${String.format("%.0f", totalMaintenance)}", Icons.Default.Build, viewModel.appThemeColor, Modifier.weight(1f)); FinanceStatCard("Combustible", "$${String.format("%.0f", totalFuel)}", Icons.Default.LocalGasStation, StatusGreen, Modifier.weight(1f)) }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) { FinanceStatCard("Mantenimiento", "$${String.format(java.util.Locale.US, "%.0f", totalMaintenance)}", Icons.Default.Build, viewModel.appThemeColor, Modifier.weight(1f)); FinanceStatCard("Combustible", "$${String.format(java.util.Locale.US, "%.0f", totalFuel)}", Icons.Default.LocalGasStation, StatusGreen, Modifier.weight(1f)) }
         
         Spacer(modifier = Modifier.height(24.dp))
         Text("GASTO MENSUAL (Año Actual)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.Gray)
@@ -2197,7 +2966,77 @@ fun FinanceScreen(viewModel: MaintenanceViewModel) {
         }
 
         Spacer(modifier = Modifier.height(32.dp)); Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) { Text("HISTORIAL DE TANQUEO", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f)); TextButton(onClick = { showFuelDialog = true }) { Icon(Icons.Default.Add, null); Text("Añadir") } }
-        Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(24.dp)) { Column(modifier = Modifier.padding(16.dp)) { if (viewModel.fuelLogs.isEmpty()) Text("No hay registros de combustible.", color = Color.Gray, modifier = Modifier.fillMaxWidth().padding(32.dp), textAlign = TextAlign.Center) else viewModel.fuelLogs.forEach { log -> Row(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) { Box(modifier = Modifier.size(40.dp).clip(CircleShape).background(StatusGreen.copy(alpha = 0.1f)), contentAlignment = Alignment.Center) { Icon(Icons.Default.LocalGasStation, null, tint = StatusGreen, modifier = Modifier.size(20.dp)) }; Spacer(modifier = Modifier.width(16.dp)); Column(modifier = Modifier.weight(1f)) { Text(log.brand.ifBlank { "Gasolinera" }, fontWeight = FontWeight.Bold); Text("${log.date} • ${log.mileage} km", fontSize = 12.sp, color = Color.Gray) }; Text("$${String.format("%.0f", log.totalCost)}", fontWeight = FontWeight.Black); IconButton(onClick = { viewModel.removeFuelLog(log, context) }) { Icon(Icons.Default.Delete, null, tint = Color.LightGray, modifier = Modifier.size(18.dp)) } }; HorizontalDivider(color = Color.LightGray.copy(alpha = 0.5f)) } } }
+        Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(24.dp)) { 
+            Column(modifier = Modifier.padding(16.dp)) { 
+                if (viewModel.fuelLogs.isEmpty()) {
+                    Text("No hay registros de combustible.", color = Color.Gray, modifier = Modifier.fillMaxWidth().padding(32.dp), textAlign = TextAlign.Center) 
+                } else {
+                    viewModel.fuelLogs.forEach { log -> 
+                        var showReceipt by remember { mutableStateOf(false) }
+                        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) { 
+                            Box(modifier = Modifier.size(40.dp).clip(CircleShape).background(StatusGreen.copy(alpha = 0.1f)), contentAlignment = Alignment.Center) { 
+                                Icon(Icons.Default.LocalGasStation, null, tint = StatusGreen, modifier = Modifier.size(20.dp)) 
+                            } 
+                            Spacer(modifier = Modifier.width(16.dp))
+                            Column(modifier = Modifier.weight(1f)) { 
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(log.brand.ifBlank { "Gasolinera" }, fontWeight = FontWeight.Bold)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Surface(color = if (log.gasType == "EXTRA") Color.Red.copy(alpha = 0.1f) else Color.Blue.copy(alpha = 0.1f), shape = RoundedCornerShape(4.dp)) {
+                                        Text(log.gasType, fontSize = 9.sp, fontWeight = FontWeight.Black, color = if (log.gasType == "EXTRA") Color.Red else Color.Blue, modifier = Modifier.padding(horizontal = 4.dp))
+                                    }
+                                }
+                                Text("${log.date} • ${log.mileage} km", fontSize = 12.sp, color = Color.Gray) 
+                                if (log.liters > 0) Text("${log.liters} Gal/L", fontSize = 11.sp, color = Color.DarkGray)
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text("$${String.format(java.util.Locale.US, "%.0f", log.totalCost)}", fontWeight = FontWeight.Black)
+                                if (log.photoBase64 != null) {
+                                    IconButton(onClick = { showReceipt = true }, modifier = Modifier.size(24.dp)) {
+                                        Icon(Icons.AutoMirrored.Filled.ReceiptLong, null, tint = PrimarySlate, modifier = Modifier.size(18.dp))
+                                    }
+                                } else {
+                                    IconButton(onClick = { updatingLog = log; fuelPhotoPicker.launch("image/*") }, modifier = Modifier.size(24.dp)) {
+                                        Icon(Icons.Default.AddAPhoto, null, tint = Color.LightGray, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                            IconButton(onClick = { viewModel.removeFuelLog(log, context) }) { Icon(Icons.Default.Delete, null, tint = Color.LightGray, modifier = Modifier.size(18.dp)) } 
+                        }
+                        HorizontalDivider(color = Color.LightGray.copy(alpha = 0.5f))
+
+                        if (showReceipt && log.photoBase64 != null) {
+                            AlertDialog(
+                                onDismissRequest = { showReceipt = false },
+                                title = { Text("Recibo de Tanqueo") },
+                                text = {
+                                    val bitmap = remember(log.photoBase64) {
+                                        try {
+                                            val bytes = Base64.decode(log.photoBase64, Base64.DEFAULT)
+                                            val bis = ByteArrayInputStream(bytes)
+                                            val gis = GZIPInputStream(bis)
+                                            val bos = ByteArrayOutputStream()
+                                            val buffer = ByteArray(1024)
+                                            var len: Int
+                                            while (gis.read(buffer).also { len = it } > 0) { bos.write(buffer, 0, len) }
+                                            val decompressed = bos.toByteArray()
+                                            BitmapFactory.decodeByteArray(decompressed, 0, decompressed.size)
+                                        } catch (e: Exception) { 
+                                            val bytes = Base64.decode(log.photoBase64, Base64.DEFAULT)
+                                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                        }
+                                    }
+                                    bitmap?.let {
+                                        Image(bitmap = it.asImageBitmap(), contentDescription = null, modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp), contentScale = ContentScale.Fit)
+                                    }
+                                },
+                                confirmButton = { TextButton(onClick = { showReceipt = false }) { Text("Cerrar") } }
+                            )
+                        }
+                    } 
+                } 
+            } 
+        }
     }
     if (showFuelDialog) AddFuelDialog(onDismiss = { showFuelDialog = false }, onConfirm = { log -> viewModel.addFuelLog(log, context); if (log.mileage > (viewModel.selectedVehicle?.odometer ?: 0)) viewModel.updateOdometer(log.mileage, context); showFuelDialog = false })
 }
@@ -2222,25 +3061,95 @@ fun ExpenseChart(data: Map<Int, Double>, color: Color) {
     }
 }
 
+
 @Composable
 fun FinanceStatCard(label: String, value: String, icon: androidx.compose.ui.graphics.vector.ImageVector, color: Color, modifier: Modifier) { Card(modifier = modifier, shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = color.copy(alpha = 0.1f))) { Column(modifier = Modifier.padding(16.dp)) { Icon(icon, null, tint = color); Spacer(modifier = Modifier.height(12.dp)); Text(label, fontSize = 12.sp, color = Color.Gray); Text(value, fontSize = 20.sp, fontWeight = FontWeight.Black, color = color) } } }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddFuelDialog(onDismiss: () -> Unit, onConfirm: (FuelLog) -> Unit) {
-    var mileage by remember { mutableStateOf("") }; var liters by remember { mutableStateOf("") }; var cost by remember { mutableStateOf("") }; var brand by remember { mutableStateOf("") }
+    var mileage by remember { mutableStateOf("") }
+    var liters by remember { mutableStateOf("") }
+    var cost by remember { mutableStateOf("") }
+    var brand by remember { mutableStateOf("") }
+    var gasType by remember { mutableStateOf("CORRIENTE") }
+    var inputMode by remember { mutableIntStateOf(0) } // 0: Cantidad, 1: Costo
+    var photoBase64 by remember { mutableStateOf<String?>(null) }
+    var date by remember { mutableStateOf(LocalDate.now()) }
+    var showDatePicker by remember { mutableStateOf(false) }
+    
+    val context = LocalContext.current
+
+    if (showDatePicker) {
+        DatePickerDialog(
+            context,
+            { _, y, m, d -> date = LocalDate.of(y, m + 1, d); showDatePicker = false },
+            date.year, date.monthValue - 1, date.dayOfMonth
+        ).show()
+    }
+
     val gasBrands = listOf("Terpel", "Primax", "Texaco", "Mobil", "Chevron", "Shell", "Gulf", "Petromil", "Biomax")
     var expanded by remember { mutableStateOf(false) }
     val filteredBrands = gasBrands.filter { it.contains(brand, ignoreCase = true) }
 
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            try {
+                val inputStream = context.contentResolver.openInputStream(uri)
+                val originalBitmap = BitmapFactory.decodeStream(inputStream)
+                val out = ByteArrayOutputStream()
+                originalBitmap.compress(Bitmap.CompressFormat.JPEG, 50, out)
+                val jpegBytes = out.toByteArray()
+                out.reset()
+                val gzipOut = GZIPOutputStream(out)
+                gzipOut.write(jpegBytes)
+                gzipOut.close()
+                photoBase64 = Base64.encodeToString(out.toByteArray(), Base64.DEFAULT)
+            } catch (e: Exception) { Toast.makeText(context, "Error al procesar foto", Toast.LENGTH_SHORT).show() }
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss, 
-        title = { Text("Registrar Tanqueo") }, 
+        title = { Text("Registrar Tanqueo", fontWeight = FontWeight.Black) }, 
         text = { 
             Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) { 
-                OutlinedTextField(value = mileage, onValueChange = { if (it.all { c -> c.isDigit() }) mileage = it }, label = { Text("Kilometraje Actual") }, modifier = Modifier.fillMaxWidth(), keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
-                OutlinedTextField(value = liters, onValueChange = { if (it.all { c -> c.isDigit() || c == '.' }) liters = it }, label = { Text("Litros/Galones") }, modifier = Modifier.fillMaxWidth(), keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
-                OutlinedTextField(value = cost, onValueChange = { if (it.all { c -> c.isDigit() || c == '.' }) cost = it }, label = { Text("Costo Total") }, modifier = Modifier.fillMaxWidth(), keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
+                Button(
+                    onClick = { showDatePicker = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color.LightGray.copy(alpha = 0.5f), contentColor = Color.Black)
+                ) {
+                    Icon(Icons.Default.CalendarMonth, null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Fecha: $date")
+                }
+
+                OutlinedTextField(value = mileage, onValueChange = { if (it.all { c -> c.isDigit() }) mileage = it }, label = { Text("Kilometraje Actual") }, modifier = Modifier.fillMaxWidth(), keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number), shape = RoundedCornerShape(12.dp))
+                
+                Text("¿Qué dato tienes?", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.Gray)
+                TabRow(selectedTabIndex = inputMode, containerColor = Color.Transparent, divider = {}) {
+                    Tab(selected = inputMode == 0, onClick = { inputMode = 0; cost = "" }, text = { Text("Cantidad (L/Gal)") })
+                    Tab(selected = inputMode == 1, onClick = { inputMode = 1; liters = "" }, text = { Text("Costo ($)") })
+                }
+
+                if (inputMode == 0) {
+                    OutlinedTextField(value = liters, onValueChange = { if (it.all { c -> c.isDigit() || c == '.' }) liters = it }, label = { Text("Litros o Galones") }, modifier = Modifier.fillMaxWidth(), keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number), shape = RoundedCornerShape(12.dp))
+                } else {
+                    OutlinedTextField(value = cost, onValueChange = { if (it.all { c -> c.isDigit() || c == '.' }) cost = it }, label = { Text("Costo Total") }, modifier = Modifier.fillMaxWidth(), keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number), shape = RoundedCornerShape(12.dp))
+                }
+
+                Text("Tipo de Gasolina", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.Gray)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { gasType = "CORRIENTE" }) {
+                        RadioButton(selected = gasType == "CORRIENTE", onClick = { gasType = "CORRIENTE" })
+                        Text("Corriente")
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { gasType = "EXTRA" }) {
+                        RadioButton(selected = gasType == "EXTRA", onClick = { gasType = "EXTRA" })
+                        Text("Extra")
+                    }
+                }
                 
                 ExposedDropdownMenuBox(
                     expanded = expanded && brand.isNotEmpty() && filteredBrands.isNotEmpty(),
@@ -2251,28 +3160,43 @@ fun AddFuelDialog(onDismiss: () -> Unit, onConfirm: (FuelLog) -> Unit) {
                         onValueChange = { brand = it.uppercase(); expanded = true },
                         label = { Text("Marca/Estación") },
                         modifier = Modifier.menuAnchor().fillMaxWidth(),
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded && brand.isNotEmpty()) }
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded && brand.isNotEmpty()) },
+                        shape = RoundedCornerShape(12.dp)
                     )
                     if (brand.isNotEmpty() && filteredBrands.isNotEmpty()) {
-                        ExposedDropdownMenu(
-                            expanded = expanded,
-                            onDismissRequest = { expanded = false }
-                        ) {
+                        ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                             filteredBrands.forEach { suggestion ->
-                                DropdownMenuItem(
-                                    text = { Text(suggestion) },
-                                    onClick = {
-                                        brand = suggestion.uppercase()
-                                        expanded = false
-                                    }
-                                )
+                                DropdownMenuItem(text = { Text(suggestion) }, onClick = { brand = suggestion.uppercase(); expanded = false })
                             }
                         }
                     }
                 }
+
+                Button(
+                    onClick = { photoPicker.launch("image/*") },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = if (photoBase64 == null) Color.LightGray else StatusGreen, contentColor = if (photoBase64 == null) Color.Black else Color.White)
+                ) {
+                    Icon(if (photoBase64 == null) Icons.AutoMirrored.Filled.ReceiptLong else Icons.Default.Check, null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(if (photoBase64 == null) "Adjuntar Recibo" else "¡Recibo Cargado!")
+                }
             } 
         }, 
-        confirmButton = { Button(onClick = { onConfirm(FuelLog(mileage = mileage.toIntOrNull() ?: 0, liters = liters.toDoubleOrNull() ?: 0.0, totalCost = cost.toDoubleOrNull() ?: 0.0, brand = brand)) }) { Text("Guardar") } }
+        confirmButton = { 
+            Button(onClick = { 
+                onConfirm(FuelLog(
+                    date = date,
+                    mileage = mileage.toIntOrNull() ?: 0, 
+                    liters = liters.toDoubleOrNull() ?: 0.0, 
+                    totalCost = cost.toDoubleOrNull() ?: 0.0, 
+                    brand = brand,
+                    gasType = gasType,
+                    photoBase64 = photoBase64
+                )) 
+            }, shape = RoundedCornerShape(12.dp)) { Text("Guardar Tanqueo") } 
+        }
     )
 }
 
@@ -2288,11 +3212,22 @@ fun SpecItem(icon: androidx.compose.ui.graphics.vector.ImageVector, label: Strin
     }
 }
 
+
 @Composable
 fun SectionHeader(title: String) { Text(title, modifier = Modifier.padding(start = 20.dp, top = 28.dp, bottom = 12.dp), fontWeight = FontWeight.ExtraBold, color = Color.DarkGray, fontSize = 14.sp, letterSpacing = 1.sp) }
 @Composable
-fun LegalDocumentCard(doc: LegalDocument, onUpdateDate: (LocalDate) -> Unit, onUpdatePdf: (Uri) -> Unit, onOpenPdf: (String) -> Unit, onToggle: () -> Unit) { 
+fun LegalDocumentCard(
+    doc: LegalDocument, 
+    viewModel: MaintenanceViewModel,
+    onUpdateDate: (LocalDate) -> Unit, 
+    onUpdatePdf: (Uri) -> Unit, 
+    onOpenPdf: (String) -> Unit, 
+    onToggle: () -> Unit,
+    onAddRecord: (ServiceRecord) -> Unit
+) { 
     var showDatePicker by remember { mutableStateOf(false) }
+    var showHistoryDialog by remember { mutableStateOf(false) }
+    var showAddRecordDialog by remember { mutableStateOf(false) }
     val context = LocalContext.current
     
     val pdfLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -2305,39 +3240,45 @@ fun LegalDocumentCard(doc: LegalDocument, onUpdateDate: (LocalDate) -> Unit, onU
     }
     
     if (showDatePicker) { 
-        val c = Calendar.getInstance()
-        DatePickerDialog(context, { _, y, m, d -> onUpdateDate(LocalDate.of(y, m + 1, d)); showDatePicker = false }, c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH)).show() 
+        DatePickerDialog(context, { _, y, m, d -> onUpdateDate(LocalDate.of(y, m + 1, d)); showDatePicker = false }, doc.issueDate.year, doc.issueDate.monthValue - 1, doc.issueDate.dayOfMonth).show() 
     }
 
-    Card(modifier = Modifier.width(170.dp).height(150.dp).clickable { onToggle() }.shadow(8.dp, RoundedCornerShape(24.dp)), shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { 
-        Column(modifier = Modifier.fillMaxSize().padding(16.dp).alpha(if (doc.isEnabled) 1f else 0.4f), verticalArrangement = Arrangement.SpaceBetween) { 
+    Card(modifier = Modifier.width(170.dp).height(155.dp).clickable { onToggle() }.shadow(8.dp, RoundedCornerShape(24.dp)), shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { 
+        Column(modifier = Modifier.fillMaxSize().padding(12.dp).alpha(if (doc.isEnabled) 1f else 0.4f), verticalArrangement = Arrangement.SpaceBetween) { 
             Column { 
-                Text(doc.name, fontWeight = FontWeight.Bold, fontSize = 19.sp, color = Color.Black)
-                Text(if (!doc.isEnabled) "Apagado" else if (doc.daysRemaining <= 0) "Vencido" else "Vence en ${doc.daysRemaining} d", fontSize = 15.sp, color = doc.statusColor) 
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Top) {
+                    Text(doc.name, fontWeight = FontWeight.Bold, fontSize = 17.sp, color = Color.Black, modifier = Modifier.weight(1f))
+                    if (doc.name == "Todo Riesgo" || doc.name == "Técnico-Mecánica" || doc.name == "SOAT") {
+                        IconButton(onClick = { showHistoryDialog = true }, modifier = Modifier.size(20.dp)) {
+                            Icon(Icons.Default.History, null, tint = Color.Gray, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+                Text(if (!doc.isEnabled) "Apagado" else if (doc.daysRemaining <= 0) "Vencido" else "Vence en ${doc.daysRemaining} d", fontSize = 13.sp, color = doc.statusColor) 
             }
-            LinearProgressIndicator(progress = { (doc.daysRemaining.toFloat() / 365f).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape), color = doc.statusColor, trackColor = doc.statusColor.copy(alpha = 0.1f))
+            LinearProgressIndicator(progress = { (doc.daysRemaining.toFloat() / (doc.validityYears * 365f)).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape), color = doc.statusColor, trackColor = doc.statusColor.copy(alpha = 0.1f))
             
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("VENCIMIENTO", fontSize = 10.sp, fontWeight = FontWeight.Black, color = PrimarySlate, modifier = Modifier.clickable { showDatePicker = true })
-                    Icon(
-                        Icons.Default.CalendarMonth, 
-                        null, 
-                        tint = PrimarySlate, 
-                        modifier = Modifier.size(16.dp).clickable { 
-                            val intent = Intent(Intent.ACTION_INSERT)
-                                .setData(CalendarContract.Events.CONTENT_URI)
-                                .putExtra(CalendarContract.Events.TITLE, "Motoride: Vence ${doc.name}")
-                                .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
-                                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, doc.expiryDate.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli())
-                                .putExtra(CalendarContract.Events.DESCRIPTION, "Renovación de ${doc.name} para la moto.")
-                            context.startActivity(intent)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { showDatePicker = true }, modifier = Modifier.size(24.dp)) {
+                        Icon(Icons.Default.CalendarMonth, null, tint = PrimarySlate, modifier = Modifier.size(18.dp))
+                    }
+                    if (doc.name == "Todo Riesgo" || doc.name == "Técnico-Mecánica" || doc.name == "SOAT") {
+                        IconButton(onClick = { showAddRecordDialog = true }, modifier = Modifier.size(24.dp)) {
+                            Icon(Icons.Default.AddCircle, null, tint = StatusGreen, modifier = Modifier.size(18.dp))
                         }
-                    )
+                    }
                 }
                 IconButton(onClick = { 
                     if (doc.pdfUri != null) {
-                        onOpenPdf(doc.pdfUri)
+                        // Diálogo para elegir entre ver o cambiar
+                        val options = arrayOf("Ver PDF", "Cambiar PDF")
+                        android.app.AlertDialog.Builder(context)
+                            .setTitle(doc.name)
+                            .setItems(options) { _, which ->
+                                if (which == 0) onOpenPdf(doc.pdfUri)
+                                else pdfLauncher.launch(arrayOf("application/pdf"))
+                            }.show()
                     } else {
                         pdfLauncher.launch(arrayOf("application/pdf"))
                     }
@@ -2347,9 +3288,136 @@ fun LegalDocumentCard(doc: LegalDocument, onUpdateDate: (LocalDate) -> Unit, onU
             }
         } 
     } 
+
+    if (showHistoryDialog) {
+        LegalHistoryDialog(onDismiss = { showHistoryDialog = false }, doc = doc, viewModel = viewModel)
+    }
+    if (showAddRecordDialog) {
+        ServiceRecordDialog(
+            onDismiss = { showAddRecordDialog = false },
+            onConfirm = { record ->
+                onAddRecord(record)
+                showAddRecordDialog = false
+            },
+            currentMileage = viewModel.selectedVehicle?.odometer ?: 0,
+            taskName = "Renovación ${doc.name}"
+        )
+    }
+}
+
+@Composable
+fun LegalHistoryDialog(onDismiss: () -> Unit, doc: LegalDocument, viewModel: MaintenanceViewModel) {
+    val history = doc.history
+    val context = LocalContext.current
+    var updatingRecordId by remember { mutableStateOf<String?>(null) }
+    
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null && updatingRecordId != null) {
+            viewModel.viewModelScope.launch {
+                try {
+                    val inputStream = context.contentResolver.openInputStream(uri)
+                    val originalBitmap = BitmapFactory.decodeStream(inputStream)
+                    val out = ByteArrayOutputStream()
+                    originalBitmap.compress(Bitmap.CompressFormat.JPEG, 50, out)
+                    val gzipOut = GZIPOutputStream(out)
+                    gzipOut.write(out.toByteArray())
+                    gzipOut.close()
+                    val photoBase64 = Base64.encodeToString(out.toByteArray(), Base64.DEFAULT)
+                    
+                    viewModel.updateLegalRecordPhoto(doc, updatingRecordId!!, photoBase64, context)
+                    updatingRecordId = null
+                } catch (e: Exception) { Toast.makeText(context, "Error al procesar foto", Toast.LENGTH_SHORT).show() }
+            }
+        }
+    }
+
+    val totalSpent = history.sumOf { it.partCost.toDoubleOrNull() ?: 0.0 }
+    AlertDialog(
+        onDismissRequest = onDismiss, 
+        title = { Text("Historial: ${doc.name}", fontWeight = FontWeight.Bold) }, 
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Card(colors = CardDefaults.cardColors(containerColor = PrimarySlate.copy(alpha = 0.1f))) {
+                    Column(modifier = Modifier.padding(12.dp).fillMaxWidth()) {
+                        Text("INVERSIÓN TOTAL ACUMULADA", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp, color = PrimarySlate)
+                        Text("$${String.format(java.util.Locale.US, "%.2f", totalSpent)}", fontWeight = FontWeight.Bold, color = PrimarySlate, fontSize = 18.sp)
+                    }
+                }
+                Box(modifier = Modifier.sizeIn(maxHeight = 350.dp)) {
+                    if (history.isEmpty()) Text("No hay registros de renovación anteriores.", color = Color.Gray, modifier = Modifier.padding(16.dp))
+                    else LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        items(items = history.asReversed()) { record ->
+                            Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Color(0xFFF1F3F4))) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text(record.date.toString(), fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        Text("$${record.partCost}", color = PrimarySlate, fontWeight = FontWeight.Bold)
+                                    }
+                                    if (record.notes.isNotBlank()) Text(record.notes, fontSize = 12.sp, color = Color.Gray)
+                                    
+                                    if (record.photos.isNotEmpty()) {
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        val bitmap = remember(record.photos.first()) {
+                                            try {
+                                                val data = record.photos.first()
+                                                val bytes = Base64.decode(data, Base64.DEFAULT)
+                                                val bis = ByteArrayInputStream(bytes)
+                                                val gis = GZIPInputStream(bis)
+                                                val bos = ByteArrayOutputStream()
+                                                val buffer = ByteArray(1024)
+                                                var len: Int
+                                                while (gis.read(buffer).also { len = it } > 0) { bos.write(buffer, 0, len) }
+                                                val decompressed = bos.toByteArray()
+                                                BitmapFactory.decodeByteArray(decompressed, 0, decompressed.size)
+                                            } catch (e: Exception) { null }
+                                        }
+                                        bitmap?.let {
+                                            Image(
+                                                bitmap = it.asImageBitmap(),
+                                                contentDescription = null,
+                                                modifier = Modifier.fillMaxWidth().height(150.dp).clip(RoundedCornerShape(8.dp)),
+                                                contentScale = ContentScale.Crop
+                                            )
+                                        }
+                                    } else {
+                                        TextButton(onClick = { updatingRecordId = record.id; photoPicker.launch("image/*") }) {
+                                            Icon(Icons.Default.AddAPhoto, null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text("Adjuntar Soporte/Recibo", fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }, 
+        confirmButton = { Button(onClick = onDismiss) { Text("Cerrar") } }
+    )
 }
 @Composable
-fun InsuranceCard(name: String, phone: String, pdfUri: Uri?, themeColor: Color, onClick: () -> Unit) { val context = LocalContext.current; Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).clickable { onClick() }.shadow(4.dp, RoundedCornerShape(24.dp)), shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) { Box(modifier = Modifier.size(56.dp).clip(RoundedCornerShape(16.dp)).background(themeColor.copy(alpha = 0.1f)), contentAlignment = Alignment.Center) { Icon(Icons.Default.SupportAgent, null, tint = themeColor, modifier = Modifier.size(28.dp)) }; Spacer(modifier = Modifier.width(16.dp)); Column(modifier = Modifier.weight(1f)) { Text(if (name.isBlank()) "Sin configurar" else name, fontWeight = FontWeight.Bold, fontSize = 17.sp); Text(if (phone.isBlank()) "Presiona para añadir" else phone, color = Color.Gray, fontSize = 13.sp) }; if (phone.isNotBlank()) IconButton(onClick = { context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$phone"))) }) { Icon(Icons.Default.Phone, null, tint = StatusGreen) }; if (pdfUri != null) IconButton(onClick = { try { context.startActivity(Intent(Intent.ACTION_VIEW, pdfUri).apply { addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) }) } catch (e: Exception) { Toast.makeText(context, "No se pudo abrir el PDF", Toast.LENGTH_SHORT).show() } }) { Icon(Icons.Default.PictureAsPdf, null, tint = themeColor) } } } }
+fun InsuranceCard(name: String, phone: String, pdfUri: String?, themeColor: Color, onOpenPdf: (String) -> Unit, onClick: () -> Unit) { 
+    val context = LocalContext.current
+    Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).clickable { onClick() }.shadow(4.dp, RoundedCornerShape(24.dp)), shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { 
+        Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) { 
+            Box(modifier = Modifier.size(56.dp).clip(RoundedCornerShape(16.dp)).background(themeColor.copy(alpha = 0.1f)), contentAlignment = Alignment.Center) { 
+                Icon(Icons.Default.SupportAgent, null, tint = themeColor, modifier = Modifier.size(28.dp)) 
+            }; 
+            Spacer(modifier = Modifier.width(16.dp)); 
+            Column(modifier = Modifier.weight(1f)) { 
+                Text(name.ifBlank { "Sin configurar" }, fontWeight = FontWeight.Bold, fontSize = 17.sp) 
+                Text(phone.ifBlank { "Presiona para añadir" }, color = Color.Gray, fontSize = 13.sp) 
+            }
+            if (phone.isNotBlank()) IconButton(onClick = { context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$phone"))) }) { 
+                Icon(Icons.Default.Phone, null, tint = StatusGreen) 
+            }; 
+            if (pdfUri != null) IconButton(onClick = { onOpenPdf(pdfUri) }) { 
+                Icon(Icons.Default.PictureAsPdf, null, tint = themeColor) 
+            } 
+        } 
+    } 
+}
 @Composable
 fun InsuranceEditDialog(onDismiss: () -> Unit, currentName: String, currentPhone: String, currentPdf: Uri?, onConfirm: (String, String, Uri?) -> Unit) {
     var name by remember { mutableStateOf(currentName) }
@@ -2426,61 +3494,134 @@ fun ManualEditDialog(onDismiss: () -> Unit, currentUrl: String, currentPdf: Uri?
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun InternalPdfViewer(pdfPath: String, onDismiss: () -> Unit) {
-    val context = LocalContext.current
-    val renderer = remember(pdfPath) {
-        val file = File(pdfPath)
-        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-        PdfRenderer(pfd)
+    var renderer by remember { mutableStateOf<PdfRenderer?>(null) }
+    var pageCount by remember { mutableIntStateOf(0) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var zoomLevel by remember { mutableFloatStateOf(1f) }
+    var isFullscreen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(pdfPath) {
+        withContext(Dispatchers.IO) {
+            try {
+                val file = File(pdfPath)
+                if (!file.exists()) {
+                    error = "El archivo no existe localmente."
+                    return@withContext
+                }
+                val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                val r = PdfRenderer(pfd)
+                withContext(Dispatchers.Main) {
+                    renderer = r
+                    pageCount = r.pageCount
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    error = "No se pudo abrir el PDF: ${e.message}"
+                }
+            }
+        }
     }
-    val pageCount = renderer.pageCount
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text("Visor de Manual", color = Color.White) },
-                navigationIcon = { IconButton(onClick = onDismiss) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = Color.White) } },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = PrimarySlate)
-            )
-        }
-    ) { padding ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding).background(Color.Gray),
-            state = rememberLazyListState(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            contentPadding = PaddingValues(8.dp)
-        ) {
-            items(pageCount) { index ->
-                val bitmap = remember(index) {
-                    val page = renderer.openPage(index)
-                    val b = Bitmap.createBitmap(page.width * 2, page.height * 2, Bitmap.Config.ARGB_8888)
-                    page.render(b, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    page.close()
-                    b
-                }
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    elevation = CardDefaults.cardElevation(4.dp),
-                    shape = RoundedCornerShape(4.dp)
+            if (!isFullscreen) {
+                TopAppBar(
+                    title = { Text(if (error != null) "Error" else "Visor de Manual", color = Color.White) },
+                    navigationIcon = { IconButton(onClick = onDismiss) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = Color.White) } },
+                    actions = {
+                        IconButton(onClick = { zoomLevel = (zoomLevel + 0.2f).coerceAtMost(3f) }) { Icon(Icons.Default.ZoomIn, null, tint = Color.White) }
+                        IconButton(onClick = { zoomLevel = (zoomLevel - 0.2f).coerceAtLeast(0.5f) }) { Icon(Icons.Default.ZoomOut, null, tint = Color.White) }
+                        IconButton(onClick = { isFullscreen = true }) { Icon(Icons.Default.Fullscreen, null, tint = Color.White) }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = PrimarySlate),
+                    windowInsets = WindowInsets.statusBars
+                )
+            }
+        },
+        floatingActionButton = {
+            if (isFullscreen) {
+                FloatingActionButton(
+                    onClick = { isFullscreen = false },
+                    containerColor = PrimarySlate.copy(alpha = 0.7f),
+                    contentColor = Color.White
                 ) {
-                    Image(
-                        bitmap = bitmap.asImageBitmap(),
-                        contentDescription = "Página ${index + 1}",
-                        modifier = Modifier.fillMaxWidth(),
-                        contentScale = ContentScale.FillWidth
-                    )
+                    Icon(Icons.Default.FullscreenExit, null)
+                }
+            }
+        },
+        contentWindowInsets = WindowInsets(0, 0, 0, 0)
+    ) { padding ->
+        val screenWidth = LocalConfiguration.current.screenWidthDp.dp
+        
+        if (error != null) {
+            Box(modifier = Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                Text(error!!, textAlign = TextAlign.Center, modifier = Modifier.padding(32.dp))
+            }
+        } else if (renderer == null) {
+            Box(modifier = Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = PrimarySlate)
+            }
+        } else {
+            val hScrollState = rememberScrollState()
+            val scope = rememberCoroutineScope()
+            Box(modifier = Modifier
+                .fillMaxSize()
+                .background(Color.DarkGray)
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        zoomLevel = (zoomLevel * zoom).coerceIn(1f, 3f)
+                        if (zoomLevel > 1f) {
+                            scope.launch {
+                                hScrollState.scrollBy(-pan.x)
+                            }
+                        }
+                    }
+                }
+                .horizontalScroll(hScrollState)
+            ) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxHeight().width(screenWidth * zoomLevel),
+                    state = rememberLazyListState(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = if (isFullscreen) PaddingValues(0.dp) else padding
+                ) {
+                    items(pageCount) { index ->
+                        val bitmap = remember(index, renderer) {
+                            val page = renderer!!.openPage(index)
+                            val b = Bitmap.createBitmap(page.width * 2, page.height * 2, Bitmap.Config.ARGB_8888)
+                            val canvas = android.graphics.Canvas(b)
+                            canvas.drawColor(android.graphics.Color.WHITE)
+                            page.render(b, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            page.close()
+                            b
+                        }
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            elevation = CardDefaults.cardElevation(4.dp),
+                            shape = RoundedCornerShape(4.dp)
+                        ) {
+                            Image(
+                                bitmap = bitmap.asImageBitmap(),
+                                contentDescription = "Página ${index + 1}",
+                                modifier = Modifier.fillMaxWidth(),
+                                contentScale = ContentScale.FillWidth
+                            )
+                        }
+                    }
                 }
             }
         }
     }
     
     DisposableEffect(Unit) {
-        onDispose { renderer.close() }
+        onDispose { renderer?.close() }
     }
 }
+
 @Composable
 fun PlaceholderCard() { Box(modifier = Modifier.width(170.dp).height(140.dp).clip(RoundedCornerShape(24.dp)).background(Color.White).padding(16.dp)) { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { Box(modifier = Modifier.size(60.dp, 12.dp).background(Color.LightGray.copy(alpha = 0.3f))); Box(modifier = Modifier.size(100.dp, 8.dp).background(Color.LightGray.copy(alpha = 0.3f))) } } }
 @Composable
-fun MaintenanceCard(task: MaintenanceTask, onDone: (ServiceRecord) -> Boolean, onEdit: (MaintenanceTask) -> Unit, onDelete: () -> Unit) {
+fun MaintenanceCard(task: MaintenanceTask, viewModel: MaintenanceViewModel, onDone: (ServiceRecord) -> Boolean, onEdit: (MaintenanceTask) -> Unit, onDelete: () -> Unit) {
     var showDoneDialog by remember { mutableStateOf(false) }
     var showHistoryDialog by remember { mutableStateOf(false) }
     
@@ -2498,66 +3639,125 @@ fun MaintenanceCard(task: MaintenanceTask, onDone: (ServiceRecord) -> Boolean, o
     }
 
     Card(
-        modifier = Modifier.fillMaxWidth().shadow(4.dp, RoundedCornerShape(24.dp)).clickable { onEdit(task) }, 
+        modifier = Modifier.fillMaxWidth().shadow(4.dp, RoundedCornerShape(24.dp)), 
         shape = RoundedCornerShape(24.dp), 
         colors = CardDefaults.cardColors(containerColor = Color.White)
     ) { 
         Column(modifier = Modifier.padding(16.dp)) { 
+            // Fila 1: Información principal e Icono
             Row(verticalAlignment = Alignment.CenterVertically) { 
-                Box(modifier = Modifier.size(56.dp).clip(RoundedCornerShape(12.dp)).background(task.statusColor.copy(alpha = 0.1f)), contentAlignment = Alignment.Center) { 
-                    Icon(taskIcon, null, tint = task.statusColor, modifier = Modifier.size(28.dp)) 
+                Box(modifier = Modifier.size(48.dp).clip(RoundedCornerShape(12.dp)).background(task.statusColor.copy(alpha = 0.1f)), contentAlignment = Alignment.Center) { 
+                    Icon(taskIcon, null, tint = task.statusColor, modifier = Modifier.size(24.dp)) 
                 }
-                Spacer(modifier = Modifier.width(16.dp))
+                Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) { 
-                    Text(task.name, fontWeight = FontWeight.Bold, fontSize = 20.sp)
-                    // Mostrar fecha si existe
+                    Text(task.name, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    
+                    val infoLines = mutableListOf<String>()
                     if (task.nextCheckDate != null && task.intervalMonths > 0) { 
                         val days = ChronoUnit.DAYS.between(LocalDate.now(), task.nextCheckDate)
-                        Text(if (days <= 0) "¡Vencido hace ${-days} d!" else "Vence en $days d", color = if (days <= 0) StatusRed else Color.Gray, fontSize = 16.sp, fontWeight = if (days <= 0) FontWeight.Bold else FontWeight.Normal) 
+                        infoLines.add(if (days <= 0) "¡Vencido hace ${-days} d!" else "Vence en $days d") 
                     }
-                    // Mostrar km si existe intervalo
                     if (task.intervalKm > 0) {
-                        Text(if (task.remainingKm <= 0) "¡Vencido hace ${-task.remainingKm} km!" else "Faltan ${task.remainingKm} km", color = if (task.remainingKm <= 0) StatusRed else Color.Gray, fontSize = 16.sp, fontWeight = if (task.remainingKm <= 0) FontWeight.Bold else FontWeight.Normal)
+                        infoLines.add(if (task.remainingKm <= 0) "¡Vencido hace ${-task.remainingKm} km!" else "Faltan ${task.remainingKm} km")
+                    }
+                    
+                    if (infoLines.isNotEmpty()) {
+                        Text(
+                            text = infoLines.joinToString(" • "),
+                            color = if (task.statusColor == StatusRed) StatusRed else Color.Gray,
+                            fontSize = 14.sp,
+                            fontWeight = if (task.statusColor == StatusRed) FontWeight.Bold else FontWeight.Normal
+                        )
                     }
                 }
-                IconButton(onClick = { showHistoryDialog = true }) { Icon(Icons.Default.History, null, tint = Color.Gray) }
-                if (task.nextCheckDate != null) {
-                    val context = LocalContext.current
-                    IconButton(onClick = { 
-                        val intent = Intent(Intent.ACTION_INSERT)
-                            .setData(CalendarContract.Events.CONTENT_URI)
-                            .putExtra(CalendarContract.Events.TITLE, "Motoride: Revisión ${task.name}")
-                            .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
-                            .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, task.nextCheckDate.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli())
-                        context.startActivity(intent)
-                    }) { Icon(Icons.Default.CalendarMonth, null, tint = PrimarySlate) }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(thickness = 0.5.dp, color = Color.LightGray.copy(alpha = 0.3f))
+            
+            // Fila 2: Acciones
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Botón Editar
+                TextButton(
+                    onClick = { onEdit(task) },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Icon(Icons.Default.Edit, null, modifier = Modifier.size(18.dp), tint = PrimarySlate)
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Editar", fontSize = 12.sp, color = PrimarySlate)
                 }
-                IconButton(onClick = { showDoneDialog = true }) { Icon(Icons.Default.CheckCircle, null, tint = PrimarySlate) }
-                IconButton(onClick = onDelete) { Icon(Icons.Default.Delete, null, tint = Color.LightGray) }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { showHistoryDialog = true }) { Icon(Icons.Default.History, null, tint = Color.Gray, modifier = Modifier.size(20.dp)) }
+                    
+                    if (task.nextCheckDate != null) {
+                        val context = LocalContext.current
+                        IconButton(onClick = { 
+                            val intent = Intent(Intent.ACTION_INSERT)
+                                .setData(CalendarContract.Events.CONTENT_URI)
+                                .putExtra(CalendarContract.Events.TITLE, "Motoride: Revisión ${task.name}")
+                                .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+                                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, task.nextCheckDate.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli())
+                            context.startActivity(intent)
+                        }) { Icon(Icons.Default.CalendarMonth, null, tint = PrimarySlate, modifier = Modifier.size(20.dp)) }
+                    }
+                    
+                    IconButton(onClick = { showDoneDialog = true }) { Icon(Icons.Default.CheckCircle, null, tint = StatusGreen, modifier = Modifier.size(26.dp)) }
+                    
+                    IconButton(onClick = onDelete) { Icon(Icons.Default.Delete, null, tint = Color.LightGray.copy(alpha = 0.8f), modifier = Modifier.size(20.dp)) }
+                }
             }
         }
     }
     if (showDoneDialog) ServiceRecordDialog(onDismiss = { showDoneDialog = false }, onConfirm = { if (onDone(it)) showDoneDialog = false }, currentMileage = task.currentMileage, taskName = task.name)
-    if (showHistoryDialog) HistoryDialog(onDismiss = { showHistoryDialog = false }, history = task.history, taskName = task.name)
+    if (showHistoryDialog) HistoryDialog(onDismiss = { showHistoryDialog = false }, task = task, viewModel = viewModel)
 }
 @Composable
-fun HistoryDialog(onDismiss: () -> Unit, history: List<ServiceRecord>, taskName: String) {
+fun HistoryDialog(onDismiss: () -> Unit, task: MaintenanceTask, viewModel: MaintenanceViewModel) {
+    val history = task.history
+    val context = LocalContext.current
+    var updatingRecordId by remember { mutableStateOf<String?>(null) }
+    
+    val servicePhotoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null && updatingRecordId != null) {
+            try {
+                val inputStream = context.contentResolver.openInputStream(uri)
+                val originalBitmap = BitmapFactory.decodeStream(inputStream)
+                val out = ByteArrayOutputStream()
+                originalBitmap.compress(Bitmap.CompressFormat.JPEG, 50, out)
+                val jpegBytes = out.toByteArray()
+                out.reset()
+                val gzipOut = GZIPOutputStream(out)
+                gzipOut.write(jpegBytes)
+                gzipOut.close()
+                val photoBase64 = Base64.encodeToString(out.toByteArray(), Base64.DEFAULT)
+                viewModel.updateServiceRecordPhoto(task, updatingRecordId!!, photoBase64, context)
+                updatingRecordId = null
+            } catch (e: Exception) { Toast.makeText(context, "Error al procesar foto", Toast.LENGTH_SHORT).show() }
+        }
+    }
+
     val totalSpent = history.sumOf { (it.partCost.toDoubleOrNull() ?: 0.0) + (it.laborCost.toDoubleOrNull() ?: 0.0) }
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("Historial: $taskName", fontWeight = FontWeight.Bold) }, text = {
+    AlertDialog(onDismissRequest = onDismiss, title = { Text("Historial: ${task.name}", fontWeight = FontWeight.Bold) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Card(colors = CardDefaults.cardColors(containerColor = PrimarySlate.copy(alpha = 0.1f))) {
                 Column(modifier = Modifier.padding(12.dp).fillMaxWidth()) {
                     Text("RESUMEN TOTAL", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp, color = PrimarySlate)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("Inversión Total:", fontSize = 13.sp)
-                        Text("$${String.format("%.2f", totalSpent)}", fontWeight = FontWeight.Bold, color = PrimarySlate)
+                        Text("$${String.format(java.util.Locale.US, "%.2f", totalSpent)}", fontWeight = FontWeight.Bold, color = PrimarySlate)
                     }
                 }
             }
             Box(modifier = Modifier.sizeIn(maxHeight = 350.dp)) {
                 if (history.isEmpty()) Text("No hay registros.", color = Color.Gray, modifier = Modifier.padding(16.dp))
                 else LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    items(history.reversed()) { record ->
+                    items(items = history.asReversed()) { record ->
                         Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Color(0xFFF1F3F4))) {
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -2566,7 +3766,7 @@ fun HistoryDialog(onDismiss: () -> Unit, history: List<ServiceRecord>, taskName:
                                 }
                                 if (record.brand.isNotBlank()) Text("Marca: ${record.brand} ${record.model}", fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                 val cost = (record.partCost.toDoubleOrNull() ?: 0.0) + (record.laborCost.toDoubleOrNull() ?: 0.0)
-                                Text("Costo Servicio: $${String.format("%.2f", cost)}", fontSize = 12.sp, color = Color.DarkGray)
+                                Text("Costo Servicio: $${String.format(java.util.Locale.US, "%.2f", cost)}", fontSize = 12.sp, color = Color.DarkGray)
                                 if (record.notes.isNotBlank()) Text(record.notes, fontSize = 12.sp, color = Color.Gray)
                                 
                                 if (record.photos.isNotEmpty()) {
@@ -2574,8 +3774,22 @@ fun HistoryDialog(onDismiss: () -> Unit, history: List<ServiceRecord>, taskName:
                                     Text("📸 Factura/Foto:", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.Gray)
                                     val bitmap = remember(record.photos.first()) {
                                         try {
-                                            val bytes = android.util.Base64.decode(record.photos.first(), android.util.Base64.DEFAULT)
-                                            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                            val data = record.photos.first()
+                                            val bytes = if (data.length > 100) {
+                                                val decoded = Base64.decode(data, Base64.DEFAULT)
+                                                try {
+                                                    // Intentar descompresión GZIP
+                                                    val bis = ByteArrayInputStream(decoded)
+                                                    val gis = GZIPInputStream(bis)
+                                                    val bos = ByteArrayOutputStream()
+                                                    val buffer = ByteArray(1024)
+                                                    var len: Int
+                                                    while (gis.read(buffer).also { len = it } > 0) { bos.write(buffer, 0, len) }
+                                                    bos.toByteArray()
+                                                } catch (e: Exception) { decoded } // Si no es GZIP, usar bytes normales
+                                            } else null
+
+                                            bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
                                         } catch (e: Exception) { null }
                                     }
                                     bitmap?.let {
@@ -2585,6 +3799,12 @@ fun HistoryDialog(onDismiss: () -> Unit, history: List<ServiceRecord>, taskName:
                                             modifier = Modifier.fillMaxWidth().height(150.dp).clip(RoundedCornerShape(8.dp)),
                                             contentScale = ContentScale.Crop
                                         )
+                                    }
+                                } else {
+                                    TextButton(onClick = { updatingRecordId = record.id; servicePhotoPicker.launch("image/*") }) {
+                                        Icon(Icons.Default.AddAPhoto, null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Adjuntar Factura", fontSize = 12.sp)
                                     }
                                 }
                             }
@@ -2622,7 +3842,12 @@ fun ServiceRecordDialog(onDismiss: () -> Unit, onConfirm: (ServiceRecord) -> Uni
                 
                 val out = java.io.ByteArrayOutputStream()
                 bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 50, out)
-                photoBase64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.DEFAULT)
+                val jpegBytes = out.toByteArray()
+                
+                // COMPRESIÓN GZIP adicional para la factura
+                val gzipOut = ByteArrayOutputStream()
+                GZIPOutputStream(gzipOut).use { it.write(jpegBytes) }
+                photoBase64 = Base64.encodeToString(gzipOut.toByteArray(), Base64.DEFAULT)
             } catch (e: Exception) { Toast.makeText(context, "Error al procesar foto", Toast.LENGTH_SHORT).show() }
         }
     }
@@ -2781,19 +4006,80 @@ fun AddTaskDialog(
     ) 
 }
 @Composable
+@OptIn(ExperimentalMaterial3Api::class)
 fun SettingsDialog(onDismiss: () -> Unit, viewModel: MaintenanceViewModel) { 
     val colors = listOf(PrimarySlate, Color(0xFFD32F2F), Color(0xFF1B5E20), Color(0xFFE65100), Color(0xFF4A148C), Color(0xFF00796B), Color(0xFFC2185B), Color(0xFF1976D2))
     val context = LocalContext.current
     var showCustomColor by remember { mutableStateOf(false) }
+    
+    // Estados locales para evitar el "parpadeo" global al mover los sliders
+    var localFontSizeScale by remember { mutableFloatStateOf(viewModel.appFontSizeScale) }
+    var localBikeOpacity by remember { mutableFloatStateOf(viewModel.appBikeOpacity) }
 
     AlertDialog(
         onDismissRequest = onDismiss, 
         title = { Text("Ajustes Motoride", fontWeight = FontWeight.Bold) }, 
         text = { 
             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) { 
+                // --- SECCIÓN DE PREVISUALIZACIÓN ---
+                Card(
+                    modifier = Modifier.fillMaxWidth().height(120.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = viewModel.appThemeColor),
+                    elevation = CardDefaults.cardElevation(4.dp)
+                ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        // Imagen de la moto de fondo (si existe)
+                        val v = viewModel.selectedVehicle
+                        if (v?.imageBase64 != null) {
+                            val bitmap = remember(v.imageBase64) {
+                                try {
+                                    if (v.imageBase64.startsWith("/")) {
+                                        android.graphics.BitmapFactory.decodeFile(v.imageBase64)
+                                    } else {
+                                        val bytes = android.util.Base64.decode(v.imageBase64, android.util.Base64.DEFAULT)
+                                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                    }
+                                } catch (e: Exception) { null }
+                            }
+                            bitmap?.let { 
+                                Image(
+                                    bitmap = it.asImageBitmap(), 
+                                    contentDescription = null, 
+                                    contentScale = ContentScale.Crop, 
+                                    modifier = Modifier.fillMaxSize().alpha(localBikeOpacity)
+                                ) 
+                            }
+                        }
+                        Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.5f)))))
+                        
+                        // Elementos de Salud en Miniatura
+                        Row(
+                            modifier = Modifier.align(Alignment.BottomStart).padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val healthColor = when { viewModel.bikeHealthScore == null -> Color.White; viewModel.bikeHealthScore!! >= 0.9f -> StatusGreen; viewModel.bikeHealthScore!! >= 0.7f -> StatusOrange; else -> StatusRed }
+                            Box(modifier = Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(progress = { viewModel.bikeHealthScore ?: 0f }, modifier = Modifier.fillMaxSize(), color = healthColor, trackColor = Color.Black.copy(alpha = 0.2f), strokeWidth = 3.dp)
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column {
+                                val healthLabel = viewModel.bikeHealthScore?.let { if (it >= 0.9f) "EXCELENTE" else if (it >= 0.7f) "BUENO" else if (it >= 0.5f) "REGULAR" else "CRÍTICO" } ?: "SIN DATOS"
+                                // Aquí aplicamos la densidad personalizada SOLO al texto de preview para verlo en vivo
+                                val currentDensity = LocalDensity.current
+                                val customDensity = Density(density = currentDensity.density, fontScale = currentDensity.fontScale * localFontSizeScale)
+                                CompositionLocalProvider(LocalDensity provides customDensity) {
+                                    Text(healthLabel, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Black)
+                                }
+                                Text("Nivel: ${viewModel.level}", color = Color.White.copy(alpha = 0.7f), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+
                 Text("Color de Tema", fontSize = 14.sp, fontWeight = FontWeight.Medium)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) { 
-                    items(colors) { c -> 
+                    items(items = colors) { c ->
                         Box(modifier = Modifier.size(40.dp).clip(CircleShape).background(c).clickable { viewModel.appThemeColor = c; viewModel.savePrefs(context) }) 
                     } 
                     item {
@@ -2803,12 +4089,40 @@ fun SettingsDialog(onDismiss: () -> Unit, viewModel: MaintenanceViewModel) {
                     }
                 } 
                 HorizontalDivider()
+                Text("Tamaño de Letra", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Slider(
+                    value = localFontSizeScale,
+                    onValueChange = { localFontSizeScale = it },
+                    onValueChangeFinished = { 
+                        viewModel.appFontSizeScale = localFontSizeScale
+                        viewModel.savePrefs(context) 
+                    },
+                    valueRange = 0.8f..1.4f,
+                    steps = 5
+                )
+                Text("Opacidad Portada", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Slider(
+                    value = localBikeOpacity,
+                    onValueChange = { localBikeOpacity = it },
+                    onValueChangeFinished = { 
+                        viewModel.appBikeOpacity = localBikeOpacity
+                        viewModel.savePrefs(context) 
+                    },
+                    valueRange = 0.1f..1f,
+                    steps = 9
+                )
                 Text("Copia de Seguridad (Google)", fontSize = 14.sp, fontWeight = FontWeight.Medium)
                 Button(onClick = { viewModel.backupToCloud(context) }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = PrimarySlate)) { 
                     if (viewModel.isSyncing) CircularProgressIndicator(color = Color.White, modifier = Modifier.size(20.dp)) 
                     else { Icon(Icons.Default.CloudUpload, null); Spacer(modifier = Modifier.width(8.dp)); Text("Sincronizar ahora") } 
                 }
                 TextButton(onClick = { viewModel.restoreFromCloud(context) }, modifier = Modifier.fillMaxWidth()) { Text("Restaurar datos guardados") } 
+                HorizontalDivider()
+                TextButton(onClick = { viewModel.clearAllData(context) }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColors(contentColor = StatusRed)) { 
+                    Icon(Icons.Default.DeleteForever, null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Borrar todos los datos locales") 
+                }
             } 
         }, 
         confirmButton = { Button(onClick = onDismiss) { Text("Cerrar") } }
@@ -2825,6 +4139,7 @@ fun SettingsDialog(onDismiss: () -> Unit, viewModel: MaintenanceViewModel) {
         )
     }
 }
+
 
 @Composable
 fun CustomColorDialog(onDismiss: () -> Unit, onColorSelected: (Color) -> Unit) {
@@ -2857,9 +4172,11 @@ fun HelpDialog(onDismiss: () -> Unit) {
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.92f),
         title = { Text("Guía de Motoride", fontWeight = FontWeight.Black, fontSize = 22.sp) },
         text = {
-            Column(modifier = Modifier.fillMaxWidth().heightIn(max = 450.dp)) {
+            Column(modifier = Modifier.fillMaxWidth().heightIn(max = 500.dp)) {
                 TabRow(selectedTabIndex = selectedTab, containerColor = Color.Transparent, contentColor = PrimarySlate) {
                     tabs.forEachIndexed { index, title ->
                         Tab(selected = selectedTab == index, onClick = { selectedTab = index }, text = { Text(title, fontSize = 12.sp) })
@@ -2871,23 +4188,24 @@ fun HelpDialog(onDismiss: () -> Unit) {
                         0 -> {
                             HelpItem(Icons.Default.Add, "Crear Alertas", "Usa el botón (+) para programar revisiones por fecha o por kilometraje.")
                             HelpItem(Icons.Default.CheckCircle, "Registrar Servicio", "Toca el check (✅) al terminar un mantenimiento para proyectar la siguiente meta.")
-                            HelpItem(Icons.Default.History, "Historial", "Consulta marcas y costos de servicios anteriores.")
-                            HelpItem(Icons.Default.OilBarrel, "Lubricación", "Recuerda lubricar tu cadena cada 600 km para evitar desgaste prematuro.")
+                            HelpItem(Icons.Default.History, "Historial", "Consulta marcas y costos de servicios anteriores. Ahora puedes adjuntar facturas después.")
+                            HelpItem(Icons.Default.NotificationsActive, "Alertas Inteligentes", "Recibe notificaciones 3 días antes de un vencimiento y marca 'Todo Bien' desde la notificación.")
                         }
                         1 -> {
-                            HelpItem(Icons.Default.PinDrop, "Parqueo", "Guarda la ubicación de tu moto al parquear y encuéntrala fácilmente después.")
-                            HelpItem(Icons.Default.Explore, "Rutas", "Planifica tu destino y abre la navegación con un toque.")
-                            HelpItem(Icons.Default.LocalGasStation, "Servicios", "Busca gasolineras, talleres, hoteles y restaurantes en tu ruta.")
+                            HelpItem(Icons.Default.Emergency, "Ficha S.O.S", "Configura tu grupo sanguíneo y contacto de emergencia para rutas seguras.")
+                            HelpItem(Icons.Default.PinDrop, "Parqueo Inteligente", "Guarda tu ubicación al parquear. La app te guiará de regreso a tu moto y te permitirá liberar el espacio.")
+                            HelpItem(Icons.Default.Explore, "4 Destinos Rápidos", "Configura hasta 4 lugares frecuentes. Usa el GPS para guardar ubicaciones exactas con un toque.")
+                            HelpItem(Icons.Default.Share, "Compartir Talleres", "Guarda tus mecánicos de confianza y comparte su ubicación y contacto rápidamente.")
                         }
                         2 -> {
-                            HelpItem(Icons.Default.LocalGasStation, "Tanqueo", "Registra cada tanqueo para que la app calcule tu rendimiento real.")
+                            HelpItem(Icons.Default.LocalGasStation, "Tanqueo y Facturas", "Registra cada tanqueo. Si olvidas la foto, puedes adjuntarla luego desde el historial.")
+                            HelpItem(Icons.Default.Stars, "Gasolina que Rinde", "La app analiza qué marca de gasolina le da mejor autonomía a tu moto.")
                             HelpItem(Icons.Default.Speed, "Eficiencia", "Si el consumo sube repentinamente, revisa bujías y filtro de aire.")
-                            HelpItem(Icons.Default.Payments, "Costo x KM", "Conoce exactamente cuánto te cuesta rodar cada kilómetro.")
                         }
                         3 -> {
-                            HelpItem(Icons.Default.Shield, "Trámites", "Configura SOAT y Tecno. La app te avisará 3 días antes del vencimiento.")
-                            HelpItem(Icons.Default.PictureAsPdf, "Póliza Digital", "Adjunta el PDF de tu seguro para mostrarlo ante cualquier autoridad.")
-                            HelpItem(Icons.Default.CalendarMonth, "Calendario", "Sincroniza tus alertas con Google Calendar para mayor seguridad.")
+                            HelpItem(Icons.Default.Shield, "Trámites Digitales", "Gestiona SOAT y Tecno. La app te avisará con tiempo para evitar multas.")
+                            HelpItem(Icons.Default.PictureAsPdf, "Visor Pro", "Visualiza manuales y seguros con zoom de pellizco, movimientos laterales y pantalla completa.")
+                            HelpItem(Icons.Default.CloudDone, "Nube Comprimida", "Tus fotos y PDFs se sincronizan en Google Cloud ocupando el mínimo espacio posible.")
                         }
                     }
                 }
@@ -2911,12 +4229,13 @@ fun ContextualHelpDialog(title: String, message: String, onDismiss: () -> Unit) 
 fun HelpIcon(title: String, message: String) {
     var showDialog by remember { mutableStateOf(false) }
     IconButton(onClick = { showDialog = true }, modifier = Modifier.size(24.dp)) {
-        Icon(Icons.Default.Help, null, tint = PrimarySlate.copy(alpha = 0.6f), modifier = Modifier.size(16.dp))
+        Icon(Icons.AutoMirrored.Filled.Help, null, tint = PrimarySlate.copy(alpha = 0.6f), modifier = Modifier.size(16.dp))
     }
     if (showDialog) {
         ContextualHelpDialog(title = title, message = message, onDismiss = { showDialog = false })
     }
 }
+
 @Composable
 fun HelpItem(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, desc: String) { Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(12.dp)) { Icon(icon, null, tint = PrimarySlate, modifier = Modifier.size(24.dp)); Column { Text(title, fontWeight = FontWeight.Bold, fontSize = 15.sp); Text(desc, fontSize = 13.sp, color = Color.DarkGray) } } }
 
@@ -2967,6 +4286,24 @@ fun HealthDetailsDialog(onDismiss: () -> Unit, viewModel: MaintenanceViewModel) 
     val criticalTasks = viewModel.tasks.filter { it.statusColor == StatusRed || it.statusColor == StatusOrange }
     val criticalDocs = viewModel.documents.filter { it.isEnabled && (it.statusColor == StatusRed || it.statusColor == StatusOrange) }
     
+    // Estado de Llantas
+    val expiredTires = mutableListOf<String>()
+    viewModel.selectedVehicle?.let { v ->
+        fun isExpired(dot: String): Boolean {
+            if (dot.length != 4) return false
+            return try {
+                val year = 2000 + dot.substring(2).toInt()
+                val week = dot.substring(0, 2).toInt()
+                val manufactureDate = LocalDate.of(year, 1, 1).plusWeeks(week.toLong())
+                manufactureDate.plusYears(3).isBefore(LocalDate.now())
+            } catch (e: Exception) { false }
+        }
+        if (isExpired(v.frontTireDot)) expiredTires.add("Delantera")
+        if (isExpired(v.rearTireDot)) expiredTires.add("Trasera")
+    }
+
+    val fuelAnomaly = viewModel.getFuelAnomaly()
+    
     // Predicción de uso intensivo
     val avgUsage = viewModel.getAverageKmPerMonth()
     val isHeavyUser = avgUsage > 1500 // Más de 1500 km al mes se considera uso intensivo
@@ -2980,7 +4317,7 @@ fun HealthDetailsDialog(onDismiss: () -> Unit, viewModel: MaintenanceViewModel) 
         onDismissRequest = onDismiss,
         title = { Text("Detalles de Salud", fontWeight = FontWeight.Black, fontSize = 20.sp) },
         text = {
-            Column(modifier = Modifier.heightIn(max = 450.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(modifier = Modifier.heightIn(max = 500.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 if (isHeavyUser) {
                     Card(colors = CardDefaults.cardColors(containerColor = PrimarySlate.copy(alpha = 0.1f))) {
                         Column(modifier = Modifier.padding(12.dp)) {
@@ -2995,36 +4332,67 @@ fun HealthDetailsDialog(onDismiss: () -> Unit, viewModel: MaintenanceViewModel) 
                     }
                 }
                 
-                if (criticalTasks.isEmpty() && criticalDocs.isEmpty()) {
+                if (criticalTasks.isEmpty() && criticalDocs.isEmpty() && expiredTires.isEmpty() && fuelAnomaly == null) {
                     Text("¡Tu moto está en excelente estado! No hay alertas pendientes.", fontSize = 16.sp)
                 } else {
                     if (criticalTasks.isNotEmpty()) {
-                        Text("MANTENIMIENTOS PENDIENTES:", fontWeight = FontWeight.Bold, color = StatusRed, fontSize = 14.sp)
-                        criticalTasks.forEach { task ->
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(task.statusColor))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("${task.name}: ", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                                Text(if (task.nextCheckDate != null) "Vence pronto" else "Faltan ${task.remainingKm} km", fontSize = 15.sp)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("MANTENIMIENTOS PENDIENTES:", fontWeight = FontWeight.ExtraBold, color = StatusRed, fontSize = 13.sp)
+                            criticalTasks.forEach { task ->
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(task.statusColor))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("${task.name}: ", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                    Text(if (task.nextCheckDate != null) "Vence pronto" else "Faltan ${task.remainingKm} km", fontSize = 14.sp)
+                                }
                             }
                         }
                     }
+
                     if (criticalDocs.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text("TRÁMITES POR VENCER:", fontWeight = FontWeight.Bold, color = StatusRed, fontSize = 14.sp)
-                        criticalDocs.forEach { doc ->
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(doc.statusColor))
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("TRÁMITES POR VENCER:", fontWeight = FontWeight.ExtraBold, color = StatusOrange, fontSize = 13.sp)
+                            criticalDocs.forEach { doc ->
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(doc.statusColor))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("${doc.name}: ", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                    Text("Vence en ${doc.daysRemaining} días", fontSize = 14.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    if (expiredTires.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("ESTADO DE LLANTAS (CRÍTICO):", fontWeight = FontWeight.ExtraBold, color = StatusRed, fontSize = 13.sp)
+                            expiredTires.forEach { tire ->
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.Warning, null, tint = StatusRed, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("La llanta $tire tiene más de 3 años. El caucho podría estar cristalizado.", fontSize = 13.sp, color = Color.Gray)
+                                }
+                            }
+                        }
+                    }
+
+                    fuelAnomaly?.let {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("ANOMALÍA DE COMBUSTIBLE:", fontWeight = FontWeight.ExtraBold, color = StatusRed, fontSize = 13.sp)
+                            Row(verticalAlignment = Alignment.Top) {
+                                Icon(Icons.AutoMirrored.Filled.TrendingDown, null, tint = StatusRed, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("${doc.name}: ", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                                Text("Vence en ${doc.daysRemaining} días", fontSize = 15.sp)
+                                Text(it, fontSize = 13.sp, color = Color.Gray)
                             }
                         }
                     }
                 }
+                
+                HorizontalDivider(color = Color.LightGray.copy(alpha = 0.3f))
+                Text("Este diagnóstico se basa en el kilometraje actual, fechas de trámites registrados y códigos DOT de tus llantas.", fontSize = 11.sp, color = Color.Gray, textAlign = TextAlign.Center)
             }
         },
-        confirmButton = { Button(onClick = onDismiss) { Text("Cerrar") } }
+        confirmButton = { Button(onClick = onDismiss) { Text("Entendido") } }
     )
 }
 
